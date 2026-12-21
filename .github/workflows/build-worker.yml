@@ -39,6 +39,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$GITHUB_SHA"
+          publish() {
+            local log="$RUNNER_TEMP/registry.log"
+            for attempt in 1 2 3; do
+              if docker push "$1" > "$log" 2>&1; then
+                tail -1 "$log"
+                return 0
+              fi
+              tail -3 "$log"
+              if grep -Eiq 'forbidden|denied|unauthorized' "$log"; then break; fi
+              sleep $((attempt * 5))
+            done
+            local reason
+            reason=$(tail -1 "$log" | sed -E 's#https?://[^ ]+#registry#g; s/[^a-zA-Z0-9 .:-]/ /g; s/[a-zA-Z0-9.-]{32,}/.../g' | cut -c1-240)
+            echo "::error::GHCR push failed for $1 - $reason"
+            return 1
+          }
+          publish "$IMAGE:$GITHUB_SHA"
           docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
-          docker push "$IMAGE:latest"
+          publish "$IMAGE:latest"
