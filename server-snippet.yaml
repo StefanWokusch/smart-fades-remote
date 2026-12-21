@@ -1,0 +1,10 @@
+# Ausschnitt für den BESTEHENDEN Dienst, kein eigener Stack.
+# Bei environment und volumes nur die neuen Einträge ergänzen.
+services:
+  music-assistant:
+    environment:
+      SF_WORKER_URL: "https://WORKER-LAN-IP:8943"
+      SF_WORKER_SHA256: "FINGERPRINT-AUS-DEM-WORKER-LOG"
+    volumes:
+      - /opt/smart-fades-remote/smart_fades:/app/venv/lib/python3.14/site-packages/music_assistant/providers/smart_fades:ro
+      - /opt/smart-fades-remote/sf_token:/run/secrets/sf_token:ro

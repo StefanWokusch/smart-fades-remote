@@ -1,0 +1,42 @@
+version: "3.8"
+
+# Deploy only on the Swarm that also runs Music Assistant.
+# Create the external overlay and secret first. See README.md.
+services:
+  analyzer:
+    image: ghcr.io/music-assistant/server:2.11.1
+    entrypoint: ["/app/venv/bin/python", "-u", "/opt/worker.py"]
+    environment:
+      TORCH_HOME: /models
+    configs:
+      - source: worker_v1
+        target: /opt/worker.py
+    secrets:
+      - sf_token
+    networks:
+      analysis:
+        aliases:
+          - smart-fades-worker
+    volumes:
+      - sf_models:/models
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${SF_WORKER_NODE:?Set SF_WORKER_NODE}
+      restart_policy:
+        condition: on-failure
+        delay: 30s
+
+configs:
+  worker_v1:
+    file: ./worker.py
+secrets:
+  sf_token:
+    external: true
+networks:
+  analysis:
+    external: true
+    name: sf-analysis
+volumes:
+  sf_models:

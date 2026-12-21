@@ -1,0 +1,20 @@
+services:
+  smart-fades-worker:
+    image: ghcr.io/music-assistant/server:2.11.1
+    entrypoint: ["/app/venv/bin/python", "-u", "/opt/sf/worker.py"]
+    restart: unless-stopped
+    init: true
+    environment:
+      TORCH_HOME: /models
+    ports:
+      - "${SF_WORKER_LAN_IP:?Set SF_WORKER_LAN_IP}:8943:8943"
+    volumes:
+      - ./worker.py:/opt/sf/worker.py:ro
+      - ./sf_token:/run/secrets/sf_token:ro
+      - sf_models:/models
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  sf_models:

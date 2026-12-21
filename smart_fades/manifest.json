@@ -1,0 +1,11 @@
+{
+  "type": "audio_analysis",
+  "domain": "smart_fades",
+  "name": "Smart Fades Remote",
+  "description": "Use a separate analysis worker for local music. Previously analyzed songs work offline.",
+  "codeowners": ["@StefanWokusch"],
+  "requirements": [],
+  "multi_instance": false,
+  "builtin": false,
+  "icon": "waveform"
+}
