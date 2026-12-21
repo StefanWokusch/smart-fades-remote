@@ -1,17 +1,20 @@
 # Smart Fades Remote
 
 Ein Swarm-Stack für Music Assistant und zwei Analyse-Worker. Das offizielle
-Server-Image bleibt updatefähig. Der Server lädt den Ordner `smart_fades/`
-über einen schreibgeschützten Bind-Mount anstelle des eingebauten Providers.
-Der Mount und die internen Schnittstellen sind auf Music Assistant 2.11.1
-mit Python 3.14 ausgelegt. Prüfe beides bei größeren Updates.
+Server-Image bleibt updatefähig. Beim Start lädt der Server die in der Stackdatei festgelegte Version von GitHub,
+prüft sie und speichert das Archiv unter `/data/.smart-fades-<Commit>.zip`.
+Er ersetzt nur den Provider `smart_fades` im Container und ruft anschließend den
+originalen Startbefehl auf. Weitere Starts derselben Version verwenden die lokale
+Kopie. Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
+2.11.1 mit Python 3.14 ausgelegt.
 
 ## In Portainer einrichten
 
 1. Warte auf den erfolgreichen [Worker-Build](https://github.com/StefanWokusch/smart-fades-remote/actions/workflows/build-worker.yml).
    Gib bei einem privaten Paket den Swarm-Knoten über Portainer Lesezugriff auf GHCR.
-2. Kopiere `smart_fades/` auf den NAS-Knoten nach `/opt/smart-fades-remote/smart_fades/`.
-   Dort müssen direkt `__init__.py`, `manifest.json`, `dispatch.py`, `remote.py` und `transport.py` liegen.
+2. Entferne beim Wechsel von der alten Vorlage nur den bisherigen Bind-Mount
+   für `/opt/smart-fades-remote/smart_fades`. Für die erste Installation muss
+   der Server `codeload.github.com` erreichen können.
 3. Aktualisiere den bestehenden Stack **musicassistant** mit [docker-stack.yml](docker-stack.yml).
    Behalte seinen Dienstnamen, Datenordner, Musikordner, Streaming-Port, die Platzierung
    und die bisherigen Traefik-Einstellungen bei. Stelle sicher, dass nur eine Instanz
@@ -28,6 +31,8 @@ mit Python 3.14 ausgelegt. Prüfe beides bei größeren Updates.
 
 ## Ablauf
 
+Music Assistant baut die Verbindungen zu den beiden Workern auf. Die internen
+Adressen `SF_WORKER_URL` und `SF_WORKER_2_URL` stehen bereits im Stack.
 Das Plugin prüft beide Dienstnamen im Standardnetz des Stacks über `GET /ready`.
 Es liest lokale Musiktitel auf dem Server, dekodiert sie und schickt je einen Titel
 pro verfügbarem Worker per `POST /analyze` über TLS 1.3 mit gemeinsamem Schlüssel.
@@ -48,9 +53,23 @@ noch veröffentlichte Ports oder Traefik.
 
 Music Assistant erwartet die [Domain smart_fades](https://github.com/music-assistant/server/blob/2.11.1/music_assistant/controllers/streams/audio_analysis.py#L479-L481)
 und [lehnt doppelte Domains ab](https://github.com/music-assistant/server/blob/2.11.1/music_assistant/mass.py#L1927-L1937).
-Prüfe bei Serverupdates den Python-Pfad und die Schnittstellen mit
-`sudo sh check-image.sh IMAGE`. Zum Rückbau deaktiviere das Plugin und entferne
-die Worker, den Plugin-Mount und die SF-Variablen aus demselben Stack.
+Die Vorgabe für `SF_PLUGIN_VERSION` enthält den Git-Commit und den SHA-256-Wert
+des Installationsskripts. Ändere sie nur für einen gezielten Versionswechsel.
+Der Installer prüft zusätzlich die fünf Providerdateien. Bei fehlgeschlagenem
+Download oder ungültiger Prüfsumme startet ein frischer Container mit dem
+mitgelieferten Provider. Die Logs melden `Smart Fades Remote unavailable`.
+Ein beschädigtes Archiv muss aus dem Cache entfernt oder eine andere Version
+eingestellt werden. Beim nächsten Start lädt der Dienst die fehlende Version.
+
+Prüfe nach größeren Updates den Startbefehl und die Schnittstellen des offiziellen
+Images. Zum Rückbau deaktiviere das Plugin und entferne `entrypoint`, `command`,
+die Worker und die SF-Variablen aus demselben Stack.
+
+Für eine neue Plugin-Version aktualisiere nach Änderungen an den Providerdateien
+`EXPECTED` in `install.py` mit dem von `python install.py` gemeldeten Wert.
+Committe die Änderung und führe `python install.py` erneut aus. Übernimm die
+ausgegebene Kombination aus Commit und Prüfsumme als `SF_PLUGIN_VERSION`.
+`python tests/test_install.py` prüft die Startlogik mit temporären Dateien.
 
 GitHub Actions prüft die Swarm-Datei, die Auftragsverteilung, TLS und den
 Ablauf mit zwei synthetischen FLAC-Dateien einschließlich einer Überblendung

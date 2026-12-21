@@ -4,7 +4,31 @@ version: "3.8"
 services:
   music-assistant:
     image: ghcr.io/music-assistant/server:latest
+    entrypoint: ["/usr/bin/tini", "-s", "--", "/app/venv/bin/python", "-I", "-c"]
+    command:
+      - |
+        import hashlib, io, os, re, sys, urllib.request, zipfile
+        from pathlib import Path
+        try:
+            rev, sha = re.fullmatch("([a-f0-9]{40}):([a-f0-9]{64})", os.environ["SF_PLUGIN_VERSION"]).groups()
+            cache = Path("/data/.smart-fades-" + rev + ".zip")
+            url = "https://codeload.github.com/StefanWokusch/smart-fades-remote/zip/" + rev
+            raw = cache.read_bytes() if cache.exists() else urllib.request.urlopen(url, timeout=20).read(4194304)
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                root = "smart-fades-remote-" + rev + "/"
+                code = archive.read(root + "install.py")
+                if hashlib.sha256(code).hexdigest() != sha: raise ValueError("Invalid installer")
+                exec(code, dict(__name__="bootstrap", archive=archive, root=root, cache=cache, raw=raw))
+        except Exception as error:
+            print("Smart Fades Remote unavailable:", error, flush=True)
+        os.execv(sys.argv[1], sys.argv[1:])
+      - /usr/local/bin/entrypoint.sh
+      - --data-dir
+      - /data
+      - --cache-dir
+      - /data/.cache
     environment:
+      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-41c3c247be2cb7d5bdfb4a454bda502dafbb90ff:3e422fb82b85ec0f43c3033abdb041ad9a9bd89f5b9e6f94296f101869efe3b9}"
       TZ: Europe/Berlin
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
       SF_WORKER_URL: https://smart-fades-laptop:8943
@@ -24,10 +48,6 @@ services:
       - type: bind
         source: ${MA_MUSIC_DIR:?Use the existing music directory}
         target: /media/music
-        read_only: true
-      - type: bind
-        source: /opt/smart-fades-remote/smart_fades
-        target: /app/venv/lib/python3.14/site-packages/music_assistant/providers/smart_fades
         read_only: true
     deploy:
       replicas: 1
