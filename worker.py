@@ -1,53 +1,22 @@
 """Independent worker entrypoint. Uses only the stock image's Smart Fades analyzer."""
 import asyncio
-import datetime as dt
-import hmac
 import json
 import logging
-import os
-import ssl
-from pathlib import Path
 from types import SimpleNamespace
 
 from aiohttp import web
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ContentType, ProviderType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.streamdetails import StreamDetails
 
+from smart_fades.transport import tls_context
+
 VERSION = 3
 PROTOCOL = f"smart-fades-pcm-v1:{VERSION}"
 RATE = 44100
 LIMIT = RATE * 2 * 1800
-
-
-def transport(folder):
-    """Keep the per-install worker identity stable across container restarts."""
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    identity = folder / "worker.pem"
-    if not identity.exists():
-        key = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Smart Fades Worker")])
-        now = dt.datetime.now(dt.timezone.utc)
-        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-                .public_key(key.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(now - dt.timedelta(days=1))
-                .not_valid_after(now + dt.timedelta(days=3650)).sign(key, hashes.SHA256()))
-        with identity.open("xb") as file:
-            identity.chmod(0o600)
-            file.write(cert.public_bytes(serialization.Encoding.PEM))
-            file.write(key.private_bytes(serialization.Encoding.PEM,
-                                         serialization.PrivateFormat.PKCS8,
-                                         serialization.NoEncryption()))
-    cert = x509.load_pem_x509_certificate(identity.read_bytes())
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(identity)
-    pin = cert.fingerprint(hashes.SHA256()).hex()
-    return context, pin
 
 
 async def analyzer():
@@ -74,14 +43,11 @@ async def analyzer():
     return provider
 
 
-def application(engine, token):
+def application(engine):
     lock = asyncio.Lock()
 
     @web.middleware
-    async def authorize(request, handler):
-        value = request.headers.get("Authorization", "").encode()
-        if not hmac.compare_digest(value, ("Bearer " + token).encode()):
-            raise web.HTTPUnauthorized()
+    async def check_request(request, handler):
         if request.headers.get("Content-Encoding"):
             raise web.HTTPUnsupportedMediaType()
         if lock.locked():
@@ -126,7 +92,7 @@ def application(engine, token):
             finally:
                 await engine.cancel(session)
 
-    app = web.Application(middlewares=[authorize], client_max_size=LIMIT,
+    app = web.Application(middlewares=[check_request], client_max_size=LIMIT,
                           handler_args={"auto_decompress": False})
     app.router.add_get("/ready", ready)
     app.router.add_post("/analyze", analyze)
@@ -134,14 +100,10 @@ def application(engine, token):
 
 
 async def init():
-    token = Path(os.environ.get("SF_TOKEN_FILE", "/run/secrets/sf_token")).read_text().strip()
-    if not token.isascii() or not token.isalnum() or len(token) < 32:
-        raise ValueError("Invalid worker token")
-    return application(await analyzer(), token)
+    return application(await analyzer())
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    context, fingerprint = transport(Path("/models/identity"))
-    print(f"SF_WORKER_SHA256={fingerprint}", flush=True)
-    web.run_app(init(), host="0.0.0.0", port=8943, ssl_context=context, access_log=None)
+    web.run_app(init(), host="0.0.0.0", port=8943, ssl_context=tls_context(server=True),
+                access_log=None)

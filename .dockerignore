@@ -1,0 +1,6 @@
+*
+!worker.py
+!Dockerfile
+!smart_fades/
+smart_fades/*
+!smart_fades/transport.py

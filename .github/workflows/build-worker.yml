@@ -1,0 +1,44 @@
+name: Smart Fades worker
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: smart-fades-worker-main
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.repository == 'StefanWokusch/smart-fades-remote' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/stefanwokusch/smart-fades-worker
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate stack and dispatch
+        run: |
+          SF_TOKEN=$(openssl rand -hex 32) MA_HOST=music.example.org MA_DATA_DIR=/tmp/data MA_MUSIC_DIR=/tmp/music SF_LAPTOP_NODE=laptop SF_AI_NODE=ai docker stack config -c docker-stack.yml >/dev/null
+          python3 tests/test_dispatch.py
+      - name: Build analysis worker
+        run: |
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$GITHUB_SHA" .
+      - name: Verify transport, analysis and offline mix
+        run: |
+          docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_transport.py
+          sh tests/run.sh "$IMAGE:$GITHUB_SHA"
+      - name: Publish worker to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+          docker push "$IMAGE:latest"

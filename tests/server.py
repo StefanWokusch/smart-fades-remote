@@ -5,9 +5,8 @@ import aiohttp
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.enums import ContentType
 import os
-import ssl
 import sys
-import hashlib
+from music_assistant.providers.smart_fades.transport import tls_context
 from pathlib import Path
 import tempfile
 import traceback
@@ -28,36 +27,24 @@ def tracks(folder):
 
 async def main():
     assert os.getenv("SF_ISOLATED_TEST") == "1"
-    for _ in range(90):
-        try:
-            cert = ssl.get_server_certificate(("127.0.0.1", 8943), timeout=5)
-            break
-        except OSError:
-            await asyncio.sleep(1)
-    else:
-        raise RuntimeError("Test worker never became ready")
-    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+    url = "https://127.0.0.1:8943"
+    tls = tls_context()
     async with aiohttp.ClientSession() as client:
-        url = "https://127.0.0.1:8943"
-        tls = aiohttp.Fingerprint(bytes.fromhex(pin))
-        async with client.get(url + "/ready", ssl=tls) as response:
-            assert response.status == 401
-        async with client.post(url + "/analyze", ssl=tls,
-                               headers={"Authorization": "Bearer " + "test" * 10}) as response:
-            assert response.status == 409
-        try:
-            await client.get(url + "/ready", ssl=aiohttp.Fingerprint(bytes(32)))
-        except aiohttp.ServerFingerprintMismatch:
-            pass
+        for _ in range(120):
+            try:
+                async with client.get(url + "/ready", ssl=tls, timeout=5) as response:
+                    assert response.status == 200
+                    break
+            except aiohttp.ClientConnectorError:
+                await asyncio.sleep(1)
         else:
-            raise AssertionError("Mismatched worker certificate accepted")
-        print("Token, version and certificate checks passed")
+            raise RuntimeError("Test worker never became ready")
+        async with client.post(url + "/analyze", ssl=tls) as response:
+            assert response.status == 409
+        print("Worker TLS and version checks passed")
     with tempfile.TemporaryDirectory() as root:
         path = Path(root)
-        token = path / "dummy"
-        token.write_text("test" * 10)
-        os.environ.update(SF_WORKER_SHA256=pin, SF_WORKER_URL="https://127.0.0.1:8943",
-                          SF_TOKEN_FILE=str(token))
+        os.environ.update(SF_WORKER_URL=url, SF_WORKER_2_URL="https://127.0.0.1:2")
         (path / "cache").mkdir()
         mass = MusicAssistant(root, str(path / "cache"), safe_mode=True)
         try:

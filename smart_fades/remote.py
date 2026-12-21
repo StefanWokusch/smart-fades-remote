@@ -6,8 +6,7 @@ import asyncio
 import json
 import math
 import os
-from contextlib import aclosing
-from pathlib import Path
+from contextlib import AsyncExitStack, aclosing
 
 import aiohttp
 from music_assistant_models.enums import ContentType, MediaType, StreamType
@@ -19,34 +18,36 @@ from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 
 from . import SUPPORTED_FEATURES
+from .dispatch import dispatch
+from .transport import tls_context
 
 VERSION = 3
 PROTOCOL = "smart-fades-pcm-v1"
 RATE = 44100
 MAX_SECONDS = 1800
 MAX_RESPONSE = 1024 * 1024
+OFFLINE = (aiohttp.ClientError, OSError, TimeoutError)
 
 
-def settings():
-    url = URL(os.environ.get("SF_WORKER_URL", ""))
+def endpoint(prefix):
+    url = URL(os.environ.get(prefix + "_URL", ""))
     if url.scheme != "https" or not url.host or url.user or url.query or url.fragment:
-        raise ValueError("Set SF_WORKER_URL to the HTTPS worker address")
-    pin = bytes.fromhex(os.environ.get("SF_WORKER_SHA256", "").replace(":", ""))
-    if len(pin) != 32:
-        raise ValueError("Set SF_WORKER_SHA256 to the worker certificate fingerprint")
-    token = Path(os.environ.get("SF_TOKEN_FILE", "/run/secrets/sf_token")).read_text().strip()
-    if not token.isascii() or not token.isalnum() or len(token) < 32:
-        raise ValueError("Use a random hex token with at least 32 characters")
-    return url, aiohttp.Fingerprint(pin), token
+        raise ValueError(f"Set {prefix}_URL to the HTTPS worker address")
+    return url
 
 
 async def setup(mass, manifest, config):
     try:
-        url, pin, token = settings()
-    except (ValueError, OSError) as exc:
+        endpoints = [endpoint("SF_WORKER")]
+        if os.environ.get("SF_WORKER_2_URL"):
+            endpoints.append(endpoint("SF_WORKER_2"))
+            if endpoints[0] == endpoints[1]:
+                raise ValueError("Worker addresses must differ")
+        context = tls_context()
+    except (ValueError, RuntimeError) as exc:
         raise SetupFailedError(f"Smart Fades Remote configuration: {exc}") from exc
     provider = RemoteSmartFades(mass, manifest, config, SUPPORTED_FEATURES)
-    provider.url, provider.pin, provider.token = url, pin, token
+    provider.endpoints, provider.context = endpoints, context
     return provider
 
 
@@ -69,7 +70,7 @@ class RemoteSmartFades(AudioAnalysisProvider):
         await super().unload(is_removed)
 
     # Live playback and regular scans must never block on a sleeping worker.
-    # This provider owns a single serial background pass for local files only.
+    # This provider owns a single shared background queue for local files only.
     async def start_analysis(self, session_id, streamdetails, audio_format):
         return False
 
@@ -83,76 +84,102 @@ class RemoteSmartFades(AudioAnalysisProvider):
         return None
 
     async def _loop(self):
-        offline = False
-        startup = True
         timeout = aiohttp.ClientTimeout(total=900, sock_connect=5, sock_read=300)
-        async with aiohttp.ClientSession(
-            headers={"Authorization": "Bearer " + self.token},
-            connector=aiohttp.TCPConnector(ssl=self.pin, limit=1),
-            timeout=timeout, auto_decompress=False, trust_env=False,
-        ) as client:
+        offline = set()
+        startup = True
+        async with AsyncExitStack() as stack:
+            workers = []
+            for url in self.endpoints:
+                client = await stack.enter_async_context(aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(ssl=self.context, limit=1),
+                    timeout=timeout, auto_decompress=False, trust_env=False,
+                ))
+                workers.append((url, client))
+
+            def unavailable(worker, err):
+                url = worker[0]
+                if url not in offline:
+                    self.logger.warning("Worker %s unavailable (%s)", url.host, err)
+                offline.add(url)
+
+            async def ready(worker):
+                url, client = worker
+                try:
+                    async with client.get(url / "ready", timeout=8, allow_redirects=False) as r:
+                        if r.status != 200 or await r.text() != f"{PROTOCOL}:{VERSION}":
+                            raise ConnectionError(f"not ready or incompatible (HTTP {r.status})")
+                except OFFLINE as exc:
+                    unavailable(worker, exc)
+                    return False
+                if url in offline:
+                    self.logger.info("Worker %s back online", url.host)
+                    offline.discard(url)
+                return True
+
             while not self.unloading:
                 try:
-                    async with client.get(self.url / "ready", timeout=8, allow_redirects=False) as r:
-                        if r.status != 200 or await r.text() != f"{PROTOCOL}:{VERSION}":
-                            raise ConnectionError(f"worker not ready or incompatible (HTTP {r.status})")
-                    if offline:
-                        self.logger.info("Worker online again, checking pending tracks")
-                    offline = False
-                    await self.scan(client)
-                except (aiohttp.ClientError, OSError, TimeoutError) as exc:
-                    if not offline:
-                        self.logger.warning("Worker unavailable (%s). Retrying in 60s.", exc)
-                    offline = True
-                    await asyncio.sleep(60)
+                    flags = await asyncio.gather(*(ready(w) for w in workers))
+                    active = [w for w, ok in zip(workers, flags) if ok]
+                    if not active:
+                        await asyncio.sleep(60)
+                        continue
+                    aa = self.mass.streams.audio_analysis
+                    tracks = await aa._find_candidates_missing_analysis({self.domain: VERSION}, limit=0)
+                    self.logger.info("Smart Fades Remote: %d pending, %d online", len(tracks), len(active))
+                    # Check sleeping workers again between batches, even during a long first import.
+                    for start in range(0, len(tracks), 16):
+                        if start and offline:
+                            active = [w for w in workers if w[0] not in offline or await ready(w)]
+                        if not active:
+                            break
+                        failures = await dispatch(tracks[start:start + 16], active, self.process, OFFLINE)
+                        for worker, error in failures:
+                            unavailable(worker, error)
+                            active.remove(worker)
+                        if not active:
+                            break
                 except Exception:
                     self.logger.exception("Smart Fades Remote scan interrupted")
                     await asyncio.sleep(300)
                 else:
-                    # The local filesystem providers can load after the analysis provider.
-                    await asyncio.sleep(60 if startup else 900)
+                    await asyncio.sleep(60 if startup or offline else 900)
                     startup = False
 
-    async def scan(self, client):
+    async def process(self, worker, row):
+        url, client = worker
         aa = self.mass.streams.audio_analysis
-        # The same query as MA's filesystem analysis, including version and retry rules.
-        tracks = await aa._find_candidates_missing_analysis({self.domain: VERSION}, limit=0)
-        self.logger.info("Smart Fades Remote: %d pending tracks", len(tracks))
-        for row in tracks:
-            if self.unloading:
+        instance, item = row["provider_instance"], row["item_id"]
+        source = self.mass.get_provider(instance)
+        if not source or not source.available:
+            return
+        try:
+            details = await source.get_stream_details(item, MediaType.TRACK)
+            if (details.stream_type != StreamType.LOCAL_FILE
+                    or not isinstance(details.path, str)
+                    or not details.duration or not 1 <= details.duration <= MAX_SECONDS):
                 return
-            instance, item = row["provider_instance"], row["item_id"]
-            source = self.mass.get_provider(instance)
-            if not source or not source.available:
-                continue
-            try:
-                details = await source.get_stream_details(item, MediaType.TRACK)
-                if (details.stream_type != StreamType.LOCAL_FILE
-                        or not isinstance(details.path, str)
-                        or not details.duration or not 1 <= details.duration <= MAX_SECONDS):
-                    continue
-                version = await aa.get_audio_analysis_version(item, instance, self.domain)
-                if version is not None and version >= VERSION:
-                    continue
-            except Exception:
-                self.logger.warning("Skipping unreadable local track %s", item, exc_info=True)
-                continue
-            try:
-                analysis = await self.analyze(client, details)
-            except (aiohttp.ClientError, OSError, TimeoutError):
-                # Stop the batch on network loss. Never label the track as defective.
-                raise
-            except Exception:
-                self.logger.warning("No valid analysis for %s", item, exc_info=True)
-                continue
-            if self.mass.get_provider(instance) is source and source.available:
-                await aa.set_audio_analysis(
-                    item_id=item, provider_instance_id_or_domain=instance,
-                    aa_provider_domain=self.domain, analysis=analysis, analysis_version=VERSION,
-                )
-                self.logger.debug("Analyzed %s", item)
+            version = await aa.get_audio_analysis_version(item, instance, self.domain)
+            if version is not None and version >= VERSION:
+                return
+        except Exception:
+            self.logger.warning("Skipping unreadable local track %s", item, exc_info=True)
+            return
+        try:
+            analysis = await self.analyze(url, client, details)
+        except OFFLINE:
+            # Let another worker retry this track if the connection fails.
+            raise
+        except Exception:
+            self.logger.warning("No valid analysis for %s", item, exc_info=True)
+            return
+        if self.mass.get_provider(instance) is source and source.available:
+            await aa.set_audio_analysis(
+                item_id=item, provider_instance_id_or_domain=instance,
+                aa_provider_domain=self.domain, analysis=analysis, analysis_version=VERSION,
+            )
+            self.logger.debug("Analyzed %s", item)
 
-    async def analyze(self, client, details):
+    async def analyze(self, url, client, details):
         fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE,
                           bit_depth=16, channels=1)
         sent = 0
@@ -166,7 +193,7 @@ class RemoteSmartFades(AudioAnalysisProvider):
                         raise ValueError("PCM limit exceeded")
                     yield chunk
 
-        async with client.post(self.url / "analyze", data=pcm(), allow_redirects=False,
+        async with client.post(url / "analyze", data=pcm(), allow_redirects=False,
                                headers={"X-Protocol": f"{PROTOCOL}:{VERSION}"}) as r:
             if r.status == 422:
                 raise ValueError("Worker rejected audio")

@@ -1,0 +1,102 @@
+version: "3.8"
+
+# Update the existing musicassistant stack in place. Keep a single database writer.
+services:
+  music-assistant:
+    image: ghcr.io/music-assistant/server:latest
+    environment:
+      TZ: Europe/Berlin
+      SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
+      SF_WORKER_URL: https://smart-fades-laptop:8943
+      SF_WORKER_2_URL: https://smart-fades-ai:8943
+    networks:
+      - default
+      - traefik
+    ports:
+      - target: 18097
+        published: 18097
+        protocol: tcp
+        mode: host
+    volumes:
+      - type: bind
+        source: ${MA_DATA_DIR:?Use the existing data directory}
+        target: /data
+      - type: bind
+        source: ${MA_MUSIC_DIR:?Use the existing music directory}
+        target: /media/music
+        read_only: true
+      - type: bind
+        source: /opt/smart-fades-remote/smart_fades
+        target: /app/venv/lib/python3.14/site-packages/music_assistant/providers/smart_fades
+        read_only: true
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.nas == true
+      restart_policy:
+        condition: any
+        delay: 15s
+      update_config:
+        parallelism: 1
+        order: stop-first
+      rollback_config:
+        parallelism: 1
+        order: stop-first
+      labels:
+        - "traefik.enable=true"
+        - "traefik.docker.network=traefik"
+        - "traefik.swarm.network=traefik"
+        - "traefik.http.routers.musicassistant.rule=Host(`${MA_HOST:?Set the existing host name}`)"
+        - "traefik.http.routers.musicassistant.entrypoints=websecure"
+        - "traefik.http.routers.musicassistant.tls=true"
+        - "traefik.http.routers.musicassistant.tls.certresolver=myresolver"
+        - "traefik.http.routers.musicassistant.service=musicassistant"
+        - "traefik.http.services.musicassistant.loadbalancer.server.port=8095"
+
+  smart-fades-laptop:
+    image: ghcr.io/stefanwokusch/smart-fades-worker:latest
+    environment:
+      SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
+    volumes:
+      - sf_laptop_models:/models
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${SF_LAPTOP_NODE:?Set the Swarm hostname}
+      restart_policy:
+        condition: any
+        delay: 15s
+      update_config:
+        order: stop-first
+      rollback_config:
+        order: stop-first
+
+  smart-fades-ai:
+    image: ghcr.io/stefanwokusch/smart-fades-worker:latest
+    environment:
+      SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
+    volumes:
+      - sf_ai_models:/models
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${SF_AI_NODE:?Set the Swarm hostname}
+      restart_policy:
+        condition: any
+        delay: 15s
+      update_config:
+        order: stop-first
+      rollback_config:
+        order: stop-first
+
+networks:
+  default: {}
+  traefik:
+    external: true
+
+volumes:
+  sf_laptop_models: {}
+  sf_ai_models: {}
