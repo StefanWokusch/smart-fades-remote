@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import time
 from contextlib import AsyncExitStack, aclosing
 
 import aiohttp
@@ -27,6 +28,11 @@ RATE = 44100
 MAX_SECONDS = 1800
 MAX_RESPONSE = 1024 * 1024
 OFFLINE = (aiohttp.ClientError, OSError, TimeoutError)
+SOURCE_RETRY_SECONDS = 3600
+
+
+class LocalAudioError(Exception):
+    """The local PCM producer failed, even if the HTTP client reports a send error."""
 
 
 def endpoint(prefix):
@@ -60,6 +66,7 @@ class RemoteSmartFades(AudioAnalysisProvider):
 
     async def loaded_in_mass(self):
         await super().loaded_in_mass()
+        self._retry_after = {}
         self._job = asyncio.create_task(self._loop(), name="smart_fades_remote")
 
     async def unload(self, is_removed=False):
@@ -149,6 +156,10 @@ class RemoteSmartFades(AudioAnalysisProvider):
         url, client = worker
         aa = self.mass.streams.audio_analysis
         instance, item = row["provider_instance"], row["item_id"]
+        key = (instance, item)
+        if self._retry_after.get(key, 0) > time.monotonic():
+            return
+        self._retry_after.pop(key, None)
         source = self.mass.get_provider(instance)
         if not source or not source.available:
             return
@@ -166,6 +177,13 @@ class RemoteSmartFades(AudioAnalysisProvider):
             return
         try:
             analysis = await self.analyze(url, client, details)
+        except LocalAudioError as exc:
+            self._retry_after[key] = time.monotonic() + SOURCE_RETRY_SECONDS
+            self.logger.warning(
+                "Local audio failed for %s/%s; skipping for %ds: %s",
+                instance, item, SOURCE_RETRY_SECONDS, exc,
+            )
+            return
         except OFFLINE:
             # Let another worker retry this track if the connection fails.
             raise
@@ -183,17 +201,38 @@ class RemoteSmartFades(AudioAnalysisProvider):
         fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE,
                           bit_depth=16, channels=1)
         sent = 0
+        source_error = None
 
         async def pcm():
-            nonlocal sent
-            async with aclosing(self.mass.streams.audio.get_media_stream(details, fmt)) as stream:
-                async for chunk in stream:
-                    sent += len(chunk)
-                    if sent > MAX_SECONDS * RATE * 2:
-                        raise ValueError("PCM limit exceeded")
-                    yield chunk
+            nonlocal sent, source_error
+            try:
+                async with aclosing(self.mass.streams.audio.get_media_stream(details, fmt)) as stream:
+                    async for chunk in stream:
+                        sent += len(chunk)
+                        if sent > MAX_SECONDS * RATE * 2:
+                            raise ValueError("PCM limit exceeded")
+                        yield chunk
+            except Exception as exc:
+                # aiohttp wraps exceptions from its request body in ClientConnectionError.
+                # Abort the upload, never let a truncated track look complete.
+                source_error = exc
+                raise
 
-        async with client.post(url / "analyze", data=pcm(), allow_redirects=False,
+        try:
+            body = await self._upload(url, client, pcm())
+        except Exception:
+            if source_error is not None:
+                raise LocalAudioError(str(source_error)) from source_error
+            raise
+        duration = sent / (2 * RATE)
+        if (details.stream_error or sent % 2 or abs(duration - details.duration) > 2
+                or body["version"] != VERSION or body["bytes"] != sent):
+            raise ValueError("Incomplete audio or incompatible result")
+        return validate(body["analysis"], duration)
+
+    @staticmethod
+    async def _upload(url, client, pcm):
+        async with client.post(url / "analyze", data=pcm, allow_redirects=False,
                                headers={"X-Protocol": f"{PROTOCOL}:{VERSION}"}) as r:
             if r.status == 422:
                 raise ValueError("Worker rejected audio")
@@ -201,12 +240,7 @@ class RemoteSmartFades(AudioAnalysisProvider):
                 raise ConnectionError(f"worker HTTP {r.status}")
             if not r.content_length or r.content_length > MAX_RESPONSE:
                 raise ValueError("Invalid response size")
-            body = json.loads(await r.read())
-        duration = sent / (2 * RATE)
-        if (details.stream_error or sent % 2 or abs(duration - details.duration) > 2
-                or body["version"] != VERSION or body["bytes"] != sent):
-            raise ValueError("Incomplete audio or incompatible result")
-        return validate(body["analysis"], duration)
+            return json.loads(await r.read())
 
 
 def validate(data, seconds):

@@ -42,6 +42,12 @@ Gespeicherte Analysen bleiben nutzbar, wenn beide Worker aus sind. Ein abgeschal
 Knoten bleibt bei 0/1. Der andere übernimmt die Warteschlange. Die Hintergrundanalyse
 umfasst lokale Musiktitel von 1 bis 1800 Sekunden. Radio und Hörbücher sind ausgenommen.
 
+Bei einem lokalen Lesefehler während der Übertragung protokolliert Music Assistant
+`Local audio failed for` mit Quelle und Titel-ID. Der Worker erhält den nächsten
+Titel. Der fehlerhafte Titel bleibt offen und wird frühestens nach einer Stunde
+erneut versucht. Ein Neustart des Plugins löscht diese Wartefrist.
+Bei einem Verbindungsabbruch kann ein anderer Worker den Titel übernehmen.
+
 Die Worker verwenden das offizielle Image 2.11.1 als Basis für Python, die
 Abhängigkeiten und den originalen Analysator. Tini startet ausschließlich
 `worker.py`. Jeder Worker benötigt AVX2 auf x86, zwei CPU-Kerne, 4 GB RAM und
