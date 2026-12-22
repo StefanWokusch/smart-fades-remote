@@ -28,7 +28,7 @@ services:
       - --cache-dir
       - /data/.cache
     environment:
-      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-41c3c247be2cb7d5bdfb4a454bda502dafbb90ff:3e422fb82b85ec0f43c3033abdb041ad9a9bd89f5b9e6f94296f101869efe3b9}"
+      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-2d85ca9c90648077cdabe7983603d4c6c6d4821c:bab0e6ae26a4ba3a975636781da9a0b5bd9f6e1884a683f4429aafd5f7132087}"
       TZ: Europe/Berlin
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
       SF_WORKER_URL: https://smart-fades-laptop:8943
