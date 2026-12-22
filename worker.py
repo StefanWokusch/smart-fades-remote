@@ -69,15 +69,32 @@ async def receive_file(reader, source):
         await asyncio.to_thread(source.write, memoryview(frame)[1:])
 
 
+class DecodeError(ValueError):
+    """The input could not be decoded into sufficiently complete audio."""
+
+
+async def decoder_message(stream):
+    # Drain continuously even for corrupt files. Keep only a small diagnostic.
+    sample = bytearray()
+    while block := await stream.read(8192):
+        sample.extend(block[:512 - len(sample)])
+    text = sample.decode("utf-8", "replace")
+    safe = "".join(c if c.isprintable() else " " for c in text)
+    return " ".join(safe.split())[:320]
+
+
 async def decode(engine, job, source, duration):
     # A seekable input handles MP4/M4A with metadata at the end. Only allow the
     # inherited descriptor as input, including for any nested demuxer requests.
     proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "1",
+        # A bad packet (including junk after the last MP3 frame) need not
+        # invalidate the entire track. Still reject widespread frame errors.
+        "ffmpeg", "-nostdin", "-v", "error", "-max_error_rate", "0.01", "-threads", "1",
         "-protocol_whitelist", "fd", "-i", "fd:", "-map", "0:a:0",
         "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1",
-        stdin=source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdin=source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
+    diagnostic = asyncio.create_task(decoder_message(proc.stderr))
     count = 0
     try:
         while True:
@@ -89,23 +106,36 @@ async def decode(engine, job, source, duration):
                 break
             count += len(chunk)
             if count > min(MAX_SECONDS, duration + 2) * CHUNK or len(chunk) % 2:
-                raise ValueError("Decoded audio exceeds declared duration")
+                raise DecodeError("Decoded audio exceeds declared duration")
             await engine.process_pcm_chunk(job, chunk)
             if len(chunk) < CHUNK:
                 break
-        if await proc.wait():
-            raise ValueError(f"FFmpeg failed with exit code {proc.returncode}")
-        if count < CHUNK or abs(count / CHUNK - duration) > 2:
-            raise ValueError("Incomplete decoded audio")
+        code = await proc.wait()
+        message = await diagnostic
+        seconds = count / CHUNK
+        if code:
+            raise DecodeError(f"FFmpeg exit {code} at {seconds:.2f}/{duration:.2f}s: {message}")
+        # A single broken header can hide many missing frames. Require close
+        # agreement with the library duration even for short damaged tracks.
+        tolerance = min(2, duration * 0.01) if message else 2
+        if count < CHUNK or abs(seconds - duration) > tolerance:
+            raise DecodeError(f"Incomplete audio {seconds:.2f}/{duration:.2f}s: {message}")
+        if message:
+            LOGGER.info("Recovered audio for %s (%.2f/%.2fs): %s", job, seconds, duration, message)
         return count
     finally:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            # Drain a paused stdout pipe, even on cancellation.
-            await proc.communicate()
+        try:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                # stderr already has its own reader. Drain stdout before waiting.
+                while await proc.stdout.read(65536):
+                    pass
+                await proc.wait()
+        finally:
+            await asyncio.gather(diagnostic, return_exceptions=True)
 
 
 async def analyze_file(engine, job, source, duration):
@@ -141,7 +171,7 @@ async def analyze(engine, job, reader, writer, duration):
                 count, data = task.result()
             except Exception as exc:
                 LOGGER.warning("Decode or analysis failed for %s: %s", job, exc)
-                await send(writer, "failed", job=job)
+                await send(writer, "failed", job=job, decode=isinstance(exc, DecodeError))
                 return
         finally:
             task.cancel()

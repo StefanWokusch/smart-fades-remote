@@ -41,6 +41,22 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.queue.claim(), job)
         self.assertIsNone(await self.queue.claim())
 
+    async def test_decode_delay_increases_until_success(self):
+        job = await self.queue.claim()
+        await self.queue.claim()
+        await self.queue.claim()
+        for hours in (1, 6, 24, 24):
+            delay = self.queue.decode_delay(job)
+            self.assertEqual(delay, hours * 3600)
+            self.queue.finish(job, delay=delay)
+            self.queue.refresh_at = 0
+            self.assertIsNone(await self.queue.claim())
+            self.queue.deferred[job] = 0
+            self.queue.refresh_at = 0
+            self.assertEqual(await self.queue.claim(), job)
+        self.queue.finish(job)
+        self.assertNotIn(job, self.queue.decode_failures)
+
     async def test_backoff(self):
         job = await self.queue.claim()
         self.queue.finish(job, delay=3600)

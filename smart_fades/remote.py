@@ -173,8 +173,9 @@ class RemoteSmartFades(AudioAnalysisProvider):
                         break
             if msg["type"] == "failed":
                 retry = False
-                delay = SOURCE_RETRY_SECONDS
-                self.logger.warning("Worker %r could not analyze %s/%s", name, instance, item)
+                delay = self._queue.decode_delay(key) if msg.get("decode") is True else SOURCE_RETRY_SECONDS
+                self.logger.warning("Worker %r could not analyze %s/%s (job %s), retry in %ds",
+                                    name, instance, item, job, delay)
                 return
             if msg["type"] != "result" or msg.get("bytes") != sent:
                 raise ValueError("Incomplete worker result")

@@ -87,9 +87,16 @@ Bei einem lokalen Lesefehler während der Übertragung protokolliert Music Assis
 `Local audio failed for` mit Quelle und Titel-ID. Der Worker erhält den nächsten
 Titel. Der fehlerhafte Titel bleibt offen und wird frühestens nach einer Stunde
 erneut versucht. Ein Neustart des Plugins löscht diese Wartefrist.
-Bei einem Dekodierfehler meldet der Worker `Decode or analysis failed`.
-Das Plugin stellt auch diesen Titel für eine Stunde zurück. Bei einem
-Verbindungsabbruch kann ein anderer Worker den Titel übernehmen.
+Einzelne fehlerhafte Audiopakete toleriert der Worker, wenn FFmpeg höchstens
+ein Prozent der Frames als fehlerhaft meldet und die dekodierte Dauer bei
+Fehlermeldungen um höchstens ein Prozent und maximal zwei Sekunden abweicht.
+`Recovered audio` kennzeichnet einen erfolgreichen Dekodiervorgang mit Fehlern.
+Bei `Decode or analysis failed` findest du die Job-ID im Music-Assistant-Log
+unter `could not analyze` zusammen mit Quelle und Titel-ID. Nach wiederholten
+Dekodierfehlern wartet das Plugin erst eine Stunde, dann sechs und danach
+jeweils 24 Stunden. Ein Plugin-Neustart setzt diese Fristen zurück.
+Analysefehler ohne Dekodierfehler werden nach einer Stunde erneut versucht.
+Bei einem Verbindungsabbruch kann ein anderer Worker den Titel übernehmen.
 
 Die Worker verwenden das offizielle Image 2.11.1 als Basis für Python, die
 Abhängigkeiten und den originalen Analysator. Tini startet ausschließlich

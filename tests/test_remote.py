@@ -127,6 +127,39 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.process_pcm_chunk.await_count, 1)
         self.assertEqual(len(first.process_pcm_chunk.await_args.args[1]), CHUNK)
 
+    async def test_mp3_recovers_tail_and_single_frame_but_rejects_long_gap(self):
+        path = self.folder / "six.mp3"
+        await asyncio.to_thread(subprocess.run, [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=6", "-c:a", "libmp3lame",
+            "-b:a", "128k", "-id3v2_version", "0", str(path),
+        ], check=True)
+        data = path.read_bytes()
+        header = data.index(bytes.fromhex("fffb"), len(data) // 2)
+        engine = NS(process_pcm_chunk=AsyncMock())
+        for label, content in (("tail", data + b"junk" * 128),
+                               ("frame", data[:header] + bytes(4) + data[header + 4:])):
+            with self.subTest(label=label), tempfile.TemporaryFile() as source:
+                source.write(content)
+                source.seek(0)
+                with self.assertLogs("smart_fades.worker", level="INFO") as logs:
+                    count = await worker.decode(engine, label, source, 6)
+                self.assertAlmostEqual(count / CHUNK, 6, delta=.06)
+                self.assertIn("Recovered audio", logs.output[0])
+        with tempfile.TemporaryFile() as source:
+            source.write(data[:header] + bytes(11000) + data[header + 11000:])
+            source.seek(0)
+            with self.assertRaises(worker.DecodeError):
+                await worker.decode(engine, "gap", source, 6)
+
+    async def test_diagnostics_are_drained_and_bounded(self):
+        stream = asyncio.StreamReader()
+        stream.feed_data(b"first error\n" + b"x" * 500000)
+        stream.feed_eof()
+        message = await worker.decoder_message(stream)
+        self.assertTrue(stream.at_eof())
+        self.assertLessEqual(len(message), 320)
+        self.assertTrue(message.startswith("first error "))
+
     async def test_skip_broken_keep_session(self):
         self.files["broken"] = self.folder / "corrupt.mp3"
         self.files["broken"].write_bytes(b"not an audio file")
@@ -135,7 +168,8 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("remote-test", level="WARNING") as logs:
             engine = self.start_worker()
             await asyncio.wait_for(self.done.wait(), 5)
-        self.assertIn("local/broken", logs.output[0])
+        self.assertRegex(logs.output[0], r"local/broken .*job [0-9a-f]{32}.*retry in 3600s")
+        self.assertEqual(self.provider._queue.decode_failures, {("local", "broken"): 1})
         self.assertEqual(self.saved, ["good"])
         self.assertEqual(self.reads, ["broken", "missing", "good"])
         self.assertIn(("local", "broken"), self.provider._queue.deferred)

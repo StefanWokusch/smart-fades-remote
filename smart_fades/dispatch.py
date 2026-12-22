@@ -12,6 +12,7 @@ class PullQueue:
         self.pending = deque()
         self.active = set()
         self.deferred = {}
+        self.decode_failures = {}
         self.refresh_at = 0
         self.lock = asyncio.Lock()
 
@@ -29,11 +30,19 @@ class PullQueue:
                     if key not in seen:
                         self.pending.append(key)
                         seen.add(key)
+                self.decode_failures = {k: n for k, n in self.decode_failures.items() if k in seen}
             if not self.pending:
                 return None
             key = self.pending.popleft()
             self.active.add(key)
             return key
+
+    def decode_delay(self, key):
+        # Limit repeat transfers of unreadable files while allowing repairs.
+        hours = (1, 6, 24)
+        index = min(self.decode_failures.get(key, 0), len(hours) - 1)
+        self.decode_failures[key] = index + 1
+        return hours[index] * 3600
 
     def finish(self, key, *, retry=False, delay=0):
         self.active.remove(key)
@@ -43,3 +52,5 @@ class PullQueue:
             self.pending.append(key)
         elif delay:
             self.deferred[key] = time.monotonic() + delay
+        else:
+            self.decode_failures.pop(key, None)
