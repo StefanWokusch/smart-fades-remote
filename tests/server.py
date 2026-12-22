@@ -1,12 +1,10 @@
 """Run against the stock MA image, a disposable DB, and two synthetic tracks."""
 import asyncio
 import subprocess
-import aiohttp
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.enums import ContentType
 import os
 import sys
-from music_assistant.providers.smart_fades.transport import tls_context
 from pathlib import Path
 import tempfile
 import traceback
@@ -27,24 +25,8 @@ def tracks(folder):
 
 async def main():
     assert os.getenv("SF_ISOLATED_TEST") == "1"
-    url = "https://127.0.0.1:8943"
-    tls = tls_context()
-    async with aiohttp.ClientSession() as client:
-        for _ in range(120):
-            try:
-                async with client.get(url + "/ready", ssl=tls, timeout=5) as response:
-                    assert response.status == 200
-                    break
-            except aiohttp.ClientConnectorError:
-                await asyncio.sleep(1)
-        else:
-            raise RuntimeError("Test worker never became ready")
-        async with client.post(url + "/analyze", ssl=tls) as response:
-            assert response.status == 409
-        print("Worker TLS and version checks passed")
     with tempfile.TemporaryDirectory() as root:
         path = Path(root)
-        os.environ.update(SF_WORKER_URL=url, SF_WORKER_2_URL="https://127.0.0.1:2")
         (path / "cache").mkdir()
         mass = MusicAssistant(root, str(path / "cache"), safe_mode=True)
         try:
@@ -68,7 +50,7 @@ async def main():
             print("Loaded", plugin.name, mass.streams.audio_analysis.smart_fades_provider_available)
             print("torch:", "torch" in sys.modules)
             assert aa.smart_fades_provider_available and "torch" not in sys.modules
-            for _ in range(60):
+            for _ in range(360):
                 if await aa.get_audio_analysis_count("smart_fades") == 2:
                     break
                 await asyncio.sleep(0.5)
@@ -81,9 +63,9 @@ async def main():
             assert not await aa._find_candidates_missing_analysis({"smart_fades":3}, 0)
             # Reload with an unreachable worker. Only stored rows can be used now.
             await mass.unload_provider("smart_fades")
-            os.environ["SF_WORKER_URL"] = "https://127.0.0.1:1"
             await mass.load_provider_config(config)
             await asyncio.sleep(.2)
+            await mass.get_provider("smart_fades")._stop()
             assert aa.smart_fades_provider_available
             mixer = mass.streams.audio.smart_fades_mixer
             fmt = AudioFormat(content_type=ContentType.PCM_S16LE,

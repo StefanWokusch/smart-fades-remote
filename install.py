@@ -8,7 +8,7 @@ import tempfile
 
 NAMES = ("__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py")
 # Digest of the five provider files, independent of GitHub ZIP compression.
-EXPECTED = "760fc0854b120cee77ee64548ac8f81bba5960c1bc160998e52f7c76de94c704"
+EXPECTED = "022242ddfbdd81b4c9e296a1b1a275136245f85a048614e180f1d1851dac41f4"
 
 
 def checksum(files):

@@ -24,7 +24,7 @@ docker run --rm -v "$volume:/models" -w /opt/smart-fades \
   --entrypoint /app/venv/bin/python "$worker" -c 'import asyncio,worker; asyncio.run(worker.analyzer())'
 export SF_TOKEN=$(openssl rand -hex 32)
 docker run --rm -d --name "$name" --network "$network" \
-  -e SF_TOKEN -v "$volume:/models" "$worker" >/dev/null
+  -e SF_SERVER=127.0.0.1 -e SF_TOKEN -v "$volume:/models" "$worker" >/dev/null
 docker run --rm --network "container:$name" -e SF_ISOLATED_TEST=1 -e SF_TOKEN \
   -v "$root/tests:/lab/tests:ro" \
   -v "$root/smart_fades:/app/venv/lib/python3.14/site-packages/music_assistant/providers/smart_fades:ro" \

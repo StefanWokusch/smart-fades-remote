@@ -1,25 +1,23 @@
-"""Independent worker entrypoint. Uses only the stock image's Smart Fades analyzer."""
+"""One pull consumer per Swarm replica. No listening ports or mounted library."""
 import asyncio
-import json
 import logging
+import os
+import random
+import socket
 from types import SimpleNamespace
 
-from aiohttp import web
-from music_assistant_models.config_entries import ProviderConfig
-from music_assistant_models.enums import ContentType, ProviderType
-from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.provider import ProviderManifest
-from music_assistant_models.streamdetails import StreamDetails
+from smart_fades.transport import (
+    ABORT, CHUNK, MAX_SECONDS, PORT, PROTOCOL, RATE, VERSION,
+    close, read_frame, receive, send, tls_context,
+)
 
-from smart_fades.transport import tls_context
-
-VERSION = 3
-PROTOCOL = f"smart-fades-pcm-v1:{VERSION}"
-RATE = 44100
-LIMIT = RATE * 2 * 1800
+LOGGER = logging.getLogger("smart_fades.worker")
 
 
 async def analyzer():
+    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.enums import ProviderType
+    from music_assistant_models.provider import ProviderManifest
     from music_assistant.helpers.util import verify_system_meets_requirements
     await verify_system_meets_requirements(
         feature_name="Smart Fades", min_memory_gb=4, min_cpu_cores=2, require_ml_inference=True
@@ -43,67 +41,96 @@ async def analyzer():
     return provider
 
 
-def application(engine):
-    lock = asyncio.Lock()
+def audio_input():
+    from music_assistant_models.enums import ContentType
+    from music_assistant_models.media_items import AudioFormat
+    from music_assistant_models.streamdetails import StreamDetails
 
-    @web.middleware
-    async def check_request(request, handler):
-        if request.headers.get("Content-Encoding"):
-            raise web.HTTPUnsupportedMediaType()
-        if lock.locked():
-            raise web.HTTPServiceUnavailable()
-        return await handler(request)
-
-    async def ready(request):
-        return web.Response(text=PROTOCOL)
-
-    async def analyze(request):
-        if request.headers.get("X-Protocol") != PROTOCOL:
-            raise web.HTTPConflict()
-        async with lock, asyncio.timeout(900):
-            fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE,
-                              bit_depth=16, channels=1)
-            details = StreamDetails(provider="remote", item_id="audio", audio_format=fmt)
-            session = "remote"
-            count = 0
-            try:
-                await engine._start_analysis(session, details, fmt)
-                while True:
-                    try:
-                        chunk = await request.content.readexactly(RATE * 2)
-                    except asyncio.IncompleteReadError as exc:
-                        chunk = exc.partial
-                    if not chunk:
-                        break
-                    count += len(chunk)
-                    if count > LIMIT or len(chunk) % 2:
-                        raise web.HTTPUnprocessableEntity()
-                    await engine.process_pcm_chunk(session, chunk)
-                    if len(chunk) < RATE * 2:
-                        break
-                if count < RATE * 2:
-                    raise web.HTTPUnprocessableEntity()
-                result = await engine._finalize(session)
-                if result is None:
-                    raise web.HTTPUnprocessableEntity()
-                return web.Response(content_type="application/json", body=json.dumps(
-                    {"version": VERSION, "bytes": count, "analysis": result.to_dict()},
-                    allow_nan=False, separators=(",", ":")).encode())
-            finally:
-                await engine.cancel(session)
-
-    app = web.Application(middlewares=[check_request], client_max_size=LIMIT,
-                          handler_args={"auto_decompress": False})
-    app.router.add_get("/ready", ready)
-    app.router.add_post("/analyze", analyze)
-    return app
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE, bit_depth=16, channels=1)
+    return StreamDetails(provider="remote", item_id="audio", audio_format=fmt), fmt
 
 
-async def init():
-    return application(await analyzer())
+async def analyze(engine, job, reader, writer):
+    count = 0
+    details, fmt = audio_input()
+    try:
+        if not await engine._start_analysis(job, details, fmt):
+            raise RuntimeError("Could not start analyzer")
+        while True:
+            async with asyncio.timeout(90):
+                chunk = await read_frame(reader, CHUNK)
+            if chunk == ABORT:
+                LOGGER.warning("Source aborted job %s, ready for next track", job)
+                return
+            if not chunk:
+                break
+            count += len(chunk)
+            if count > CHUNK * MAX_SECONDS or len(chunk) % 2:
+                raise ValueError("Invalid PCM")
+            await engine.process_pcm_chunk(job, chunk)
+        if count < CHUNK:
+            raise ValueError("Missing PCM")
+        # A long inference must not look like a lost worker.
+        task = asyncio.create_task(engine._finalize(job))
+        try:
+            while not (await asyncio.wait({task}, timeout=20))[0]:
+                if reader.at_eof():
+                    raise ConnectionError("Server disconnected")
+                await send(writer, "busy", job=job)
+            result = task.result()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if result is None:
+            await send(writer, "failed", job=job)
+            LOGGER.warning("No analysis for job %s", job)
+            return
+        await send(writer, "result", job=job, bytes=count, analysis=result.to_dict())
+        LOGGER.info("Sent analysis for %s (%.1fs of audio)", job, count / CHUNK)
+    finally:
+        await engine.cancel(job)
+
+
+async def session(engine, context, host, port=PORT):
+    async with asyncio.timeout(15):
+        reader, writer = await asyncio.open_connection(host, port, ssl=context,
+                                                       ssl_shutdown_timeout=3)
+    try:
+        await send(writer, "register", protocol=PROTOCOL, name=socket.gethostname())
+        reply = await receive(reader, timeout=15)
+        if reply["type"] != "registered" or reply.get("protocol") != PROTOCOL:
+            raise ValueError("Incompatible server")
+        LOGGER.info("Registered with %s:%d, waiting for tracks", host, port)
+        while True:
+            await send(writer, "ready")
+            msg = await receive(reader, timeout=120)
+            if msg["type"] == "wait":
+                await asyncio.sleep(min(30, max(0.1, msg["seconds"])))
+                continue
+            if msg["type"] != "job":
+                raise ValueError("Expected a job")
+            LOGGER.info("Starting job %s", msg["job"])
+            async with asyncio.timeout(1500):
+                await analyze(engine, msg["job"], reader, writer)
+    finally:
+        await close(writer)
+
+
+async def main():
+    context = tls_context()
+    host = os.environ.get("SF_SERVER", "music-assistant")
+    LOGGER.info("Preparing analyzer for %s:%d", host, PORT)
+    engine = await analyzer()
+    while True:
+        try:
+            await session(engine, context, host)
+        except (OSError, EOFError) as exc:
+            LOGGER.warning("Connection to %s interrupted (%s), reconnecting", host, exc)
+        except Exception:
+            LOGGER.exception("Worker session failed, reconnecting")
+        await asyncio.sleep(random.uniform(3, 8))
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    web.run_app(init(), host="0.0.0.0", port=8943, ssl_context=tls_context(server=True),
-                access_log=None)
+    asyncio.run(main())

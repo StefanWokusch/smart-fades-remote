@@ -1,6 +1,9 @@
 """Shared worker transport. TLS 1.3 with a random external PSK, no certificate fallback."""
+import asyncio
+import json
 import os
 import ssl
+import struct
 
 
 def tls_context(*, server=False):
@@ -22,3 +25,52 @@ def tls_context(*, server=False):
         # declining the PSK and offering a certificate in its place.
         ctx.set_psk_client_callback(lambda hint: (identity, key))
     return ctx
+
+
+# One authenticated connection per replica. Each frame has a four-byte network-order
+# length. Control frames are JSON. In a job, a zero length ends PCM and a single
+# byte aborts it (16-bit PCM always has an even number of bytes).
+VERSION = 3  # existing MA analysis format, independent of the wire protocol
+PROTOCOL = f"smart-fades-pull-v1:{VERSION}"
+PORT = 8943
+RATE = 44100
+CHUNK = RATE * 2
+MAX_SECONDS = 1800
+MAX_RESULT = 1024 * 1024
+ABORT = b"!"
+
+
+async def write_frame(writer, data):
+    writer.write(struct.pack("!I", len(data)) + data)
+    await writer.drain()
+
+
+async def read_frame(reader, limit):
+    size, = struct.unpack("!I", await reader.readexactly(4))
+    if size > limit:
+        raise ValueError("Oversized worker frame")
+    return await reader.readexactly(size)
+
+
+async def send(writer, kind, **values):
+    data = json.dumps(dict(type=kind, **values), allow_nan=False, separators=(",", ":")).encode()
+    if len(data) > MAX_RESULT:
+        raise ValueError("Oversized worker message")
+    await write_frame(writer, data)
+
+
+async def receive(reader, limit=1024, timeout=60):
+    async with asyncio.timeout(timeout):
+        msg = json.loads(await read_frame(reader, limit))
+    if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
+        raise ValueError("Expected worker message")
+    return msg
+
+
+async def close(writer):
+    writer.close()
+    try:
+        async with asyncio.timeout(3):
+            await writer.wait_closed()
+    except (OSError, TimeoutError):
+        writer.transport.abort()
