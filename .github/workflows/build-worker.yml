@@ -30,11 +30,22 @@ jobs:
       - name: Build analysis worker
         run: |
           docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$GITHUB_SHA" .
-      - name: Verify transport, analysis and offline mix
+      - name: Verify TLS transport
         run: |
           docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_transport.py
-          docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_remote.py
-          sh tests/run.sh "$IMAGE:$GITHUB_SHA"
+      - name: Verify replica scaling and interrupted jobs
+        run: |
+          docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_remote.py -v
+      - name: Verify real analysis and offline mix
+        run: |
+          log="$RUNNER_TEMP/analysis.log"
+          if ! sh tests/run.sh "$IMAGE:$GITHUB_SHA" > "$log" 2>&1; then
+            tail -80 "$log"
+            grep -E 'Error:|Exception:|Failed to|Traceback|\.py", line |AssertionError|ERROR|WARNING|^Verified|^Coverage' "$log" \
+              | tail -12 | cut -c1-300 | sed -E 's/[[:xdigit:]]{48,}/[redacted]/g; s/^/::error::/' || true
+            exit 1
+          fi
+          tail -15 "$log"
       - name: Publish worker to GitHub Container Registry
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
