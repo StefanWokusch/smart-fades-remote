@@ -28,7 +28,7 @@ services:
       - --cache-dir
       - /data/.cache
     environment:
-      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-25ffd02859ee27b3e74c8a7b21092f7525304d5d:16b8a15b909c22b93ee552778957119aad81710bb69a277ca79eabb75b15b326}"
+      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-a4e94f18f3cfd7547f306485ca9a3ccfd5c3214e:b70e0b6fbd48b940c9a92837b1de4855e054937413e6cf72ca89d04825696a9e}"
       TZ: Europe/Berlin
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
     networks:
@@ -73,7 +73,7 @@ services:
         - "traefik.http.services.musicassistant.loadbalancer.server.port=8095"
 
   smart-fades-laptop:
-    image: ghcr.io/stefanwokusch/smart-fades-worker:25ffd02859ee27b3e74c8a7b21092f7525304d5d
+    image: ghcr.io/stefanwokusch/smart-fades-worker:a4e94f18f3cfd7547f306485ca9a3ccfd5c3214e
     environment:
       SF_SERVER: music-assistant
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
@@ -93,7 +93,7 @@ services:
         order: stop-first
 
   smart-fades-ai:
-    image: ghcr.io/stefanwokusch/smart-fades-worker:25ffd02859ee27b3e74c8a7b21092f7525304d5d
+    image: ghcr.io/stefanwokusch/smart-fades-worker:a4e94f18f3cfd7547f306485ca9a3ccfd5c3214e
     environment:
       SF_SERVER: music-assistant
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
