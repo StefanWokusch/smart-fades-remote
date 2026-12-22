@@ -35,7 +35,13 @@ jobs:
           docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_transport.py
       - name: Verify replica scaling and interrupted jobs
         run: |
-          docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_remote.py -v
+          log="$RUNNER_TEMP/worker-tests.log"
+          if ! docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_remote.py -v > "$log" 2>&1; then
+            tail -80 "$log"
+            grep -E 'Error|FAIL|ffmpeg|FFmpeg|WARNING' "$log" | tail -10 | cut -c1-300 | sed 's/^/::error::/' || true
+            exit 1
+          fi
+          tail -20 "$log"
       - name: Verify real analysis and offline mix
         run: |
           log="$RUNNER_TEMP/analysis.log"
@@ -68,5 +74,5 @@ jobs:
             return 1
           }
           publish "$IMAGE:$GITHUB_SHA"
-          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:pull-v1"
-          publish "$IMAGE:pull-v1"
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:file-v2"
+          publish "$IMAGE:file-v2"

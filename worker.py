@@ -4,10 +4,11 @@ import logging
 import os
 import random
 import socket
+import tempfile
 from types import SimpleNamespace
 
 from smart_fades.transport import (
-    ABORT, CHUNK, MAX_SECONDS, PORT, PROTOCOL, RATE, VERSION,
+    ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_SECONDS, PORT, PROTOCOL, RATE, VERSION,
     close, read_frame, receive, send, tls_context,
 )
 
@@ -50,45 +51,103 @@ def audio_input():
     return StreamDetails(provider="remote", item_id="audio", audio_format=fmt), fmt
 
 
-async def analyze(engine, job, reader, writer):
+async def receive_file(reader, source):
+    size = 0
+    while True:
+        async with asyncio.timeout(90):
+            frame = await read_frame(reader, FILE_BLOCK + 1)
+        if frame == ABORT:
+            return None
+        if not frame:
+            if not size:
+                raise ValueError("Empty file")
+            await asyncio.to_thread(source.seek, 0)
+            return size
+        size += len(frame) - 1
+        if not frame.startswith(DATA) or len(frame) == 1 or size > MAX_FILE_BYTES:
+            raise ValueError("Invalid file block")
+        await asyncio.to_thread(source.write, memoryview(frame)[1:])
+
+
+async def decode(engine, job, source, duration):
+    # A seekable input handles MP4/M4A with metadata at the end. Only allow the
+    # inherited descriptor as input, including for any nested demuxer requests.
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "1",
+        "-protocol_whitelist", "fd", "-i", "fd:", "-map", "0:a:0",
+        "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1",
+        stdin=source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
     count = 0
+    try:
+        while True:
+            try:
+                chunk = await proc.stdout.readexactly(CHUNK)
+            except asyncio.IncompleteReadError as exc:
+                chunk = exc.partial
+            if not chunk:
+                break
+            count += len(chunk)
+            if count > min(MAX_SECONDS, duration + 2) * CHUNK or len(chunk) % 2:
+                raise ValueError("Decoded audio exceeds declared duration")
+            await engine.process_pcm_chunk(job, chunk)
+            if len(chunk) < CHUNK:
+                break
+        if await proc.wait():
+            raise ValueError(f"FFmpeg failed with exit code {proc.returncode}")
+        if count < CHUNK or abs(count / CHUNK - duration) > 2:
+            raise ValueError("Incomplete decoded audio")
+        return count
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            # Drain a paused stdout pipe, even on cancellation.
+            await proc.communicate()
+
+
+async def analyze_file(engine, job, source, duration):
     details, fmt = audio_input()
     try:
         if not await engine._start_analysis(job, details, fmt):
             raise RuntimeError("Could not start analyzer")
-        while True:
-            async with asyncio.timeout(90):
-                chunk = await read_frame(reader, CHUNK)
-            if chunk == ABORT:
-                LOGGER.warning("Source aborted job %s, ready for next track", job)
-                return
-            if not chunk:
-                break
-            count += len(chunk)
-            if count > CHUNK * MAX_SECONDS or len(chunk) % 2:
-                raise ValueError("Invalid PCM")
-            await engine.process_pcm_chunk(job, chunk)
-        if count < CHUNK:
-            raise ValueError("Missing PCM")
-        # A long inference must not look like a lost worker.
-        task = asyncio.create_task(engine._finalize(job))
+        count = await decode(engine, job, source, duration)
+        result = await engine._finalize(job)
+        if result is None:
+            raise ValueError("No analysis")
+        return count, result.to_dict()
+    finally:
+        await engine.cancel(job)
+
+
+async def analyze(engine, job, reader, writer, duration):
+    if type(duration) not in (int, float) or not 1 <= duration <= MAX_SECONDS:
+        raise ValueError("Invalid job duration")
+    with tempfile.TemporaryFile() as source:
+        size = await receive_file(reader, source)
+        if size is None:
+            LOGGER.warning("Source aborted job %s, ready for next track", job)
+            return
+        LOGGER.info("Received %d original bytes for %s, decoding locally", size, job)
+        task = asyncio.create_task(analyze_file(engine, job, source, duration))
         try:
             while not (await asyncio.wait({task}, timeout=20))[0]:
                 if reader.at_eof():
                     raise ConnectionError("Server disconnected")
                 await send(writer, "busy", job=job)
-            result = task.result()
+            try:
+                count, data = task.result()
+            except Exception as exc:
+                LOGGER.warning("Decode or analysis failed for %s: %s", job, exc)
+                await send(writer, "failed", job=job)
+                return
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if result is None:
-            await send(writer, "failed", job=job)
-            LOGGER.warning("No analysis for job %s", job)
-            return
-        await send(writer, "result", job=job, bytes=count, analysis=result.to_dict())
-        LOGGER.info("Sent analysis for %s (%.1fs of audio)", job, count / CHUNK)
-    finally:
-        await engine.cancel(job)
+    await send(writer, "result", job=job, bytes=size, pcm_bytes=count, analysis=data)
+    LOGGER.info("Sent analysis for %s (%.1fs of audio)", job, count / CHUNK)
 
 
 async def session(engine, context, host, port=PORT):
@@ -111,7 +170,7 @@ async def session(engine, context, host, port=PORT):
                 raise ValueError("Expected a job")
             LOGGER.info("Starting job %s", msg["job"])
             async with asyncio.timeout(1500):
-                await analyze(engine, msg["job"], reader, writer)
+                await analyze(engine, msg["job"], reader, writer, msg["duration"])
     finally:
         await close(writer)
 

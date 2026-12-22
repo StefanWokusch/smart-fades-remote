@@ -1,14 +1,15 @@
-"""Pull-based Smart Fades provider. The MA host owns decoding, storage and mixing."""
+"""Pull-based Smart Fades provider. The MA host owns file access, storage and mixing."""
 from __future__ import annotations
 
 import asyncio
 import math
+import os
+import stat
 import uuid
 from contextlib import aclosing
 
-from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import SetupFailedError
-from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
@@ -16,7 +17,7 @@ from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from . import SUPPORTED_FEATURES
 from .dispatch import PullQueue
 from .transport import (
-    ABORT, CHUNK, MAX_RESULT, MAX_SECONDS, PORT, PROTOCOL, RATE, VERSION,
+    ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_RESULT, MAX_SECONDS, PORT, PROTOCOL, VERSION,
     close, receive, send, tls_context, write_frame,
 )
 
@@ -24,7 +25,7 @@ SOURCE_RETRY_SECONDS = 3600
 
 
 class LocalAudioError(Exception):
-    """The local PCM producer failed independently of the worker connection."""
+    """The library file could not be opened or read."""
 
 
 async def setup(mass, manifest, config, *, auto_setup=False):
@@ -53,7 +54,6 @@ class RemoteSmartFades(AudioAnalysisProvider):
         self._sessions_remote = set()
         self._stopping = False
         self._queue = PullQueue(self._fetch)
-        self._decoders = asyncio.Semaphore(2)
         self._server = await asyncio.start_server(
             self._accept, host, port, ssl=self.context, ssl_handshake_timeout=10,
             ssl_shutdown_timeout=3, start_serving=False,
@@ -123,9 +123,6 @@ class RemoteSmartFades(AudioAnalysisProvider):
             while not self._stopping:
                 if (await receive(reader))["type"] != "ready":
                     raise ValueError("Expected a worker pull")
-                if self._decoders.locked():
-                    await send(writer, "wait", seconds=2)
-                    continue
                 await self._job(reader, writer, name)
         except (OSError, EOFError, ValueError) as exc:
             self.logger.info("Smart Fades worker %r disconnected: %s", name, exc)
@@ -139,36 +136,34 @@ class RemoteSmartFades(AudioAnalysisProvider):
         retry = True
         delay = 0
         try:
-            async with self._decoders:
-                key = await self._queue.claim()
-                if key is None:
-                    await send(writer, "wait", seconds=10)
-                    return
-                instance, item = key
-                job = uuid.uuid4().hex
-                started = False
-                try:
-                    async with asyncio.timeout(60):
-                        source, details = await self._details(instance, item)
-                    if details is None:
-                        retry = False
-                        await send(writer, "wait", seconds=0.1)
-                        return
-                    await send(writer, "job", job=job)
-                    started = True
-                    async with asyncio.timeout(600):
-                        sent = await self._stream(writer, details)
-                except LocalAudioError as exc:
+            key = await self._queue.claim()
+            if key is None:
+                await send(writer, "wait", seconds=10)
+                return
+            instance, item = key
+            job = uuid.uuid4().hex
+            started = False
+            try:
+                async with asyncio.timeout(60):
+                    source, details = await self._details(instance, item)
+                if details is None:
                     retry = False
-                    delay = SOURCE_RETRY_SECONDS
-                    self.logger.warning("Local audio failed for %s/%s; skipping for %ds: %s",
-                                        instance, item, delay, exc)
-                    if started:
-                        await write_frame(writer, ABORT)
-                    else:
-                        await send(writer, "wait", seconds=0.1)
+                    await send(writer, "wait", seconds=0.1)
                     return
-            # Release the NAS decoder while this replica does the expensive work.
+                await send(writer, "job", job=job, duration=details.duration)
+                started = True
+                async with asyncio.timeout(600):
+                    sent = await self._stream_file(writer, details)
+            except LocalAudioError as exc:
+                retry = False
+                delay = SOURCE_RETRY_SECONDS
+                self.logger.warning("Local audio failed for %s/%s; skipping for %ds: %s",
+                                    instance, item, delay, exc)
+                if started:
+                    await write_frame(writer, ABORT)
+                else:
+                    await send(writer, "wait", seconds=0.1)
+                return
             async with asyncio.timeout(900):
                 while True:
                     msg = await receive(reader, MAX_RESULT, timeout=90)
@@ -183,7 +178,11 @@ class RemoteSmartFades(AudioAnalysisProvider):
                 return
             if msg["type"] != "result" or msg.get("bytes") != sent:
                 raise ValueError("Incomplete worker result")
-            analysis = validate(msg["analysis"], sent / CHUNK)
+            decoded = msg.get("pcm_bytes")
+            if (type(decoded) is not int or decoded % 2 or not CHUNK <= decoded <= MAX_SECONDS * CHUNK
+                    or abs(decoded / CHUNK - details.duration) > 2):
+                raise ValueError("Invalid decoded duration")
+            analysis = validate(msg["analysis"], decoded / CHUNK)
             if self.mass.get_provider(instance) is source and source.available:
                 await self.mass.streams.audio_analysis.set_audio_analysis(
                     item_id=item, provider_instance_id_or_domain=instance,
@@ -212,33 +211,38 @@ class RemoteSmartFades(AudioAnalysisProvider):
         )
         return source, None if version is not None and version >= VERSION else details
 
-    async def _pcm(self, details):
-        fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE,
-                          bit_depth=16, channels=1)
+    async def _file_blocks(self, details):
+        # Respect the filesystem provider's open-time checks. Never accept a path
+        # from a worker, nor fall back to opening a path if the provider refuses.
         try:
-            async with aclosing(self.mass.streams.audio.get_media_stream(details, fmt)) as stream:
-                async for chunk in stream:
-                    yield chunk
+            paths, fds = await self.mass.streams.audio.open_local_files(details, [details.path])
+            if fds:
+                source = os.fdopen(fds[0], "rb", buffering=0)
+            else:
+                source = await asyncio.to_thread(open, paths[0], "rb", buffering=0)
+            with source:
+                info = await asyncio.to_thread(os.fstat, source.fileno())
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_FILE_BYTES:
+                    raise ValueError("Expected a regular audio file of at most 2 GiB")
+                remaining = info.st_size
+                while remaining:
+                    data = await asyncio.to_thread(source.read, min(remaining, FILE_BLOCK))
+                    if not data:
+                        raise ValueError("Incomplete file")
+                    remaining -= len(data)
+                    yield data
+                after = await asyncio.to_thread(os.fstat, source.fileno())
+                if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                    raise ValueError("File changed during transfer")
         except Exception as exc:
             raise LocalAudioError(str(exc)) from exc
 
-    async def _stream(self, writer, details):
+    async def _stream_file(self, writer, details):
         sent = 0
-        buffer = bytearray()
-        async with aclosing(self._pcm(details)) as pcm:
-            async for chunk in pcm:
-                sent += len(chunk)
-                if sent > MAX_SECONDS * CHUNK:
-                    raise LocalAudioError("PCM limit exceeded")
-                buffer.extend(chunk)
-                while len(buffer) >= CHUNK:
-                    await write_frame(writer, buffer[:CHUNK])
-                    del buffer[:CHUNK]
-        if (details.stream_error or sent < CHUNK or sent % 2
-                or abs(sent / CHUNK - details.duration) > 2):
-            raise LocalAudioError("Incomplete audio")
-        if buffer:
-            await write_frame(writer, buffer)
+        async with aclosing(self._file_blocks(details)) as blocks:
+            async for data in blocks:
+                await write_frame(writer, DATA + data)
+                sent += len(data)
         await write_frame(writer, b"")
         return sent
 

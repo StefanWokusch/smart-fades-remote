@@ -28,15 +28,18 @@ def tls_context(*, server=False):
 
 
 # One authenticated connection per replica. Each frame has a four-byte network-order
-# length. Control frames are JSON. In a job, a zero length ends PCM and a single
-# byte aborts it (16-bit PCM always has an even number of bytes).
+# length. A job carries original file data, with a DATA prefix so even a one-byte
+# tail is distinct from ABORT. An empty frame completes the file.
 VERSION = 3  # existing MA analysis format, independent of the wire protocol
-PROTOCOL = f"smart-fades-pull-v1:{VERSION}"
+PROTOCOL = f"smart-fades-file-v2:{VERSION}"
 PORT = 8943
 RATE = 44100
 CHUNK = RATE * 2
 MAX_SECONDS = 1800
 MAX_RESULT = 1024 * 1024
+FILE_BLOCK = 256 * 1024
+MAX_FILE_BYTES = 2 * 1024**3
+DATA = b"+"
 ABORT = b"!"
 
 

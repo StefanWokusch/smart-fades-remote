@@ -3,6 +3,8 @@ import asyncio
 import logging
 import os
 import sys
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -10,13 +12,12 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
-from smart_fades.transport import CHUNK, PROTOCOL, close, receive, send, tls_context
+from smart_fades.transport import CHUNK, DATA, FILE_BLOCK, PROTOCOL, close, receive, send, tls_context
 
 with patch.dict(sys.modules, {
-    "music_assistant_models.enums": NS(ContentType=NS(PCM_S16LE=1), MediaType=NS(TRACK=1),
+    "music_assistant_models.enums": NS(MediaType=NS(TRACK=1),
                                        StreamType=NS(LOCAL_FILE=1)),
     "music_assistant_models.errors": NS(SetupFailedError=RuntimeError),
-    "music_assistant_models.media_items": NS(AudioFormat=NS),
     "music_assistant.models.audio_analysis": NS(AudioAnalysisData=NS(from_dict=lambda d: NS(**d))),
     "music_assistant.models.audio_analysis_provider": NS(AudioAnalysisProvider=object),
 }):
@@ -40,12 +41,25 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.done = asyncio.Event()
         self.target = 3
 
-        async def pcm(details, fmt):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.track = self.folder / "tone.flac"
+        await asyncio.to_thread(subprocess.run, ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1",
+                        "-c:a", "flac", str(self.track)], check=True)
+        self.files = {}
+        self.fds = []
+
+        async def open_files(details, paths):
             self.reads.append(details.path)
-            yield bytes(CHUNK // 2)
-            if details.path == "broken":
-                raise OSError("FFmpeg: excessive decode errors")
-            yield bytes(CHUNK // 2)
+            if details.path == "missing":
+                raise OSError("Access refused by provider")
+            path = self.files.get(details.path, self.track)
+            if details.path == "by_descriptor":
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                self.fds.append(fd)
+                return ["provider-checked-file"], (fd,)
+            return [str(path)], ()
 
         async def save(**kwargs):
             self.saved.append(kwargs["item_id"])
@@ -64,7 +78,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 _find_candidates_missing_analysis=rows)
         self.provider = p = RemoteSmartFades()
         p.mass = NS(get_provider=Mock(return_value=source),
-                    streams=NS(audio_analysis=aa, audio=NS(get_media_stream=pcm)))
+                    streams=NS(audio_analysis=aa, audio=NS(open_local_files=open_files)))
         p.domain = "smart_fades"
         p.logger = logging.getLogger("remote-test")
         with patch.dict(os.environ, SF_TOKEN="af" * 32):
@@ -114,15 +128,18 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(first.process_pcm_chunk.await_args.args[1]), CHUNK)
 
     async def test_skip_broken_keep_session(self):
-        self.items = ["broken", "radio", "good"]
+        self.files["broken"] = self.folder / "corrupt.mp3"
+        self.files["broken"].write_bytes(b"not an audio file")
+        self.items = ["broken", "radio", "missing", "good"]
         self.target = 1
         with self.assertLogs("remote-test", level="WARNING") as logs:
             engine = self.start_worker()
             await asyncio.wait_for(self.done.wait(), 5)
         self.assertIn("local/broken", logs.output[0])
         self.assertEqual(self.saved, ["good"])
-        self.assertEqual(self.reads, ["broken", "good"])
+        self.assertEqual(self.reads, ["broken", "missing", "good"])
         self.assertIn(("local", "broken"), self.provider._queue.deferred)
+        self.assertIn(("local", "missing"), self.provider._queue.deferred)
         self.assertEqual(engine.cancel.await_count, 2)
 
     async def test_disconnect_reassigns_job(self):
@@ -150,11 +167,56 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await receive(reader))["type"], "registered")
             await send(writer, "ready")
             self.assertEqual((await receive(reader))["type"], "job")
-            while await worker.read_frame(reader, CHUNK):
+            while await worker.read_frame(reader, FILE_BLOCK + 1):
                 pass
             await send(writer, "result", job="stale", bytes=CHUNK, analysis=result().to_dict())
             self.assertEqual(await asyncio.wait_for(reader.read(), 4), b"")
             self.assertEqual(self.saved, [])
+        finally:
+            await close(writer)
+
+    async def test_original_bytes_and_single_byte_tail(self):
+        path = self.folder / "raw"
+        original = os.urandom(FILE_BLOCK * 2) + b"!"
+        path.write_bytes(original)
+        self.files["one"] = path
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port, ssl=self.client)
+        try:
+            await send(writer, "register", protocol=PROTOCOL, name="test")
+            await receive(reader)
+            await send(writer, "ready")
+            msg = await receive(reader)
+            self.assertEqual(msg["type"], "job")
+            self.assertNotIn("path", msg)
+            received = bytearray()
+            while frame := await worker.read_frame(reader, FILE_BLOCK + 1):
+                self.assertEqual(frame[:1], DATA)
+                received.extend(frame[1:])
+            self.assertEqual(original, received)
+        finally:
+            await close(writer)
+
+    async def test_provider_descriptor_and_seekable_inputs(self):
+        self.items = ["by_descriptor", "aac"]
+        self.target = 2
+        for key, codec, ext in (("by_descriptor", "libmp3lame", "mp3"), ("aac", "aac", "m4a")):
+            path = self.folder / ("sample." + ext)
+            await asyncio.to_thread(subprocess.run, ["ffmpeg", "-v", "error", "-i", str(self.track), "-c:a", codec,
+                            str(path)], check=True)
+            self.files[key] = path
+        engine = self.start_worker()
+        await asyncio.wait_for(self.done.wait(), 10)
+        self.assertEqual(self.saved, self.items)
+        self.assertEqual(engine._finalize.await_count, 2)
+        with self.assertRaises(OSError):
+            os.fstat(self.fds[0])
+
+    async def test_old_pcm_worker_is_rejected(self):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port, ssl=self.client)
+        try:
+            await send(writer, "register", protocol="smart-fades-pull-v1:3", name="old")
+            self.assertEqual(await asyncio.wait_for(reader.read(), 4), b"")
+            self.assertFalse(self.reads)
         finally:
             await close(writer)
 
