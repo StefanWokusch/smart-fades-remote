@@ -47,9 +47,13 @@ async def main():
             mass.config.set("providers/smart_fades", config.to_dict())
             await mass.load_provider_config(config)
             plugin = mass.get_provider("smart_fades")
+            # MA only exposes the provider after loaded_in_mass starts the listener.
+            await asyncio.wait_for(plugin.initialized.wait(), 10)
+            assert plugin._server.is_serving(), "Pull listener was not started"
             print("Loaded", plugin.name, mass.streams.audio_analysis.smart_fades_provider_available)
             print("torch:", "torch" in sys.modules)
-            assert aa.smart_fades_provider_available and "torch" not in sys.modules
+            assert aa.smart_fades_provider_available, "Smart Fades missing after initialization"
+            assert "torch" not in sys.modules, "Inference imported on MA host"
             for _ in range(360):
                 if await aa.get_audio_analysis_count("smart_fades") == 2:
                     break
@@ -64,8 +68,9 @@ async def main():
             # Reload with an unreachable worker. Only stored rows can be used now.
             await mass.unload_provider("smart_fades")
             await mass.load_provider_config(config)
-            await asyncio.sleep(.2)
-            await mass.get_provider("smart_fades")._stop()
+            plugin = mass.get_provider("smart_fades")
+            await asyncio.wait_for(plugin.initialized.wait(), 10)
+            await plugin._stop()
             assert aa.smart_fades_provider_available
             mixer = mass.streams.audio.smart_fades_mixer
             fmt = AudioFormat(content_type=ContentType.PCM_S16LE,
