@@ -26,10 +26,13 @@ jobs:
       - name: Validate stack and dispatch
         run: |
           SF_TOKEN=$(openssl rand -hex 32) MA_HOST=music.example.org MA_DATA_DIR=/tmp/data MA_MUSIC_DIR=/tmp/music SF_LAPTOP_NODE=laptop SF_AI_NODE=ai docker stack config -c docker-stack.yml >/dev/null
+          python3 tests/test_install.py
           python3 tests/test_dispatch.py
       - name: Build analysis worker
         run: |
-          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$GITHUB_SHA" .
+          pin=$(python3 install.py)
+          docker build --label "io.github.stefanwokusch.smart-fades.plugin=$pin" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$GITHUB_SHA" .
       - name: Verify TLS transport
         run: |
           docker run --rm --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" "$IMAGE:$GITHUB_SHA" -B /test/tests/test_transport.py

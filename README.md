@@ -1,11 +1,12 @@
 # Smart Fades Remote
 
 Ein Swarm-Stack für Music Assistant und zwei skalierbare Worker-Dienste. Das offizielle
-Server-Image bleibt updatefähig. Beim Start lädt der Server die in der Stackdatei festgelegte Version von GitHub,
-prüft sie und speichert das Archiv unter `/data/.smart-fades-<Commit>.zip`.
-Er ersetzt nur den Provider `smart_fades` im Container und ruft anschließend den
-originalen Startbefehl auf. Weitere Starts derselben Version verwenden die lokale
-Kopie. Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
+Server-Image bleibt updatefähig. Beim Start liest der Server die Plugin-Version
+aus den öffentlichen Metadaten von `smart-fades-worker:file-v2`. Er lädt das
+passende Archiv von GitHub, prüft es und speichert es unter
+`/data/.smart-fades-<Commit>.zip`. Er ersetzt nur den Provider `smart_fades`
+im Container und ruft anschließend den originalen Startbefehl auf.
+Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
 2.11.1 mit Python 3.14 ausgelegt. Das Datenformat der Analyse bleibt bei Version 3.
 
 ## In Portainer einrichten
@@ -14,7 +15,8 @@ Kopie. Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
    Gib bei einem privaten Paket den Swarm-Knoten über Portainer Lesezugriff auf GHCR.
 2. Entferne beim Wechsel von der alten Vorlage nur den bisherigen Bind-Mount
    für `/opt/smart-fades-remote/smart_fades`. Für die erste Installation muss
-   der Server `codeload.github.com` erreichen können.
+   der Server Zugriff auf die öffentliche GitHub Container Registry (inklusive Weiterleitungen),
+   `raw.githubusercontent.com` und `codeload.github.com` haben.
 3. Aktualisiere den bestehenden Stack **musicassistant** mit [docker-stack.yml](docker-stack.yml).
    Behalte seinen Dienstnamen, Datenordner, Musikordner, Streaming-Port, die Platzierung
    und die bisherigen Traefik-Einstellungen bei. Stelle sicher, dass nur eine Instanz
@@ -34,9 +36,15 @@ Kopie. Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
 Aktualisiere beim Umstieg Plugin und Worker im selben Stack. Entferne einen
 alten Portainer-Wert für `SF_PLUGIN_VERSION`, damit die Vorgabe im YAML greift.
 Behalte `SF_TOKEN` bei. Die alten `SF_WORKER_URL` und `SF_WORKER_2_URL` entfallen.
-Die Worker-Images sind auf den Commit des Plugins festgelegt. Die Version
-`file-v2` überträgt Originaldateien und ist mit dem früheren PCM-Protokoll
+Lasse `SF_PLUGIN_VERSION` auf dem Standardwert `latest`. Die Worker verwenden
+den beweglichen Tag `file-v2`. Dieser Kanal überträgt Originaldateien und ist mit dem früheren PCM-Protokoll
 `pull-v1` inkompatibel. Alte Worker erhalten keine Aufträge von diesem Plugin.
+
+Für spätere Updates lasse Portainer die Images neu abrufen und aktualisiere
+den Stack. Falls der Dienst `music-assistant` unverändert weiterläuft, erzwinge
+für diesen Dienst ein Update, damit er das Plugin beim Start neu prüft.
+Ein laufender Container aktualisiert sich nicht selbst. Der alte Worker-Tag
+`latest` bleibt für frühere Installationen reserviert.
 
 Setze `deploy.replicas` im jeweiligen Worker-Dienst auf die gewünschte Anzahl,
 zum Beispiel 2 bei `smart-fades-laptop` und 4 bei `smart-fades-ai`.
@@ -94,13 +102,20 @@ noch veröffentlichte Ports oder Traefik.
 
 Music Assistant erwartet die [Domain smart_fades](https://github.com/music-assistant/server/blob/2.11.1/music_assistant/controllers/streams/audio_analysis.py#L479-L481)
 und [lehnt doppelte Domains ab](https://github.com/music-assistant/server/blob/2.11.1/music_assistant/mass.py#L1927-L1937).
-Die Vorgabe für `SF_PLUGIN_VERSION` enthält den Git-Commit und den SHA-256-Wert
-des Installationsskripts. Ändere sie nur für einen gezielten Versionswechsel.
-Der Installer prüft zusätzlich die fünf Providerdateien. Bei fehlgeschlagenem
-Download oder ungültiger Prüfsumme startet ein frischer Container mit dem
-mitgelieferten Provider. Die Logs melden `Smart Fades Remote unavailable`.
-Ein beschädigtes Archiv muss aus dem Cache entfernt oder eine andere Version
-eingestellt werden. Beim nächsten Start lädt der Dienst die fehlende Version.
+Der Stack prüft den kleinen Updater anhand einer festen SHA-256-Prüfsumme.
+Diese ändert sich nur bei Änderungen am Updater selbst. Im Modus `latest`
+vertraut der Server dem Herausgeber des öffentlichen Worker-Images.
+Das Image-Label `io.github.stefanwokusch.smart-fades.plugin` liefert
+Git-Commit und SHA-256 des Installationsskripts. Der Updater prüft das Skript,
+der Installer zusätzlich die fünf Providerdateien. Der Server lädt keine
+Image-Layer des Workers herunter.
+
+Wenn der Abruf oder die Prüfung scheitert, verwendet der Updater das zuletzt
+erfolgreich installierte Archiv des Kanals aus `/data`. Bei der ersten Installation
+ohne verwendbare Kopie bleibt der mitgelieferte Provider im frischen Container.
+Schütze das beschreibbare Datenverzeichnis vor unbefugten Änderungen.
+Für einen gezielten Rollback setze `SF_PLUGIN_VERSION` auf `<Commit>:<SHA-256>`
+und beide Worker-Tags auf denselben Commit.
 
 Prüfe nach größeren Updates den Startbefehl und die Schnittstellen des offiziellen
 Images. Zum Rückbau deaktiviere das Plugin und entferne `entrypoint`, `command`,
@@ -108,8 +123,8 @@ die Worker und die SF-Variablen aus demselben Stack.
 
 Für eine neue Plugin-Version aktualisiere nach Änderungen an den Providerdateien
 `EXPECTED` in `install.py` mit dem von `python install.py` gemeldeten Wert.
-Committe die Änderung und führe `python install.py` erneut aus. Übernimm die
-ausgegebene Kombination aus Commit und Prüfsumme als `SF_PLUGIN_VERSION` und setze die Image-Tags beider Worker auf den veröffentlichten Build.
+GitHub Actions trägt den von `python install.py` ermittelten Wert beim Build
+ins Image ein und aktualisiert nach den Tests den Tag `file-v2`.
 `python tests/test_install.py` prüft die Startlogik mit temporären Dateien.
 
 GitHub Actions prüft die Swarm-Datei, die Auftragsverteilung beim Skalieren und Trennen, TLS und den

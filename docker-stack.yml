@@ -7,18 +7,21 @@ services:
     entrypoint: ["/usr/bin/tini", "-s", "--", "/app/venv/bin/python", "-I", "-c"]
     command:
       - |
-        import hashlib, io, os, re, sys, urllib.request, zipfile
+        import hashlib, os, sys, urllib.request
         from pathlib import Path
         try:
-            rev, sha = re.fullmatch("([a-f0-9]{40}):([a-f0-9]{64})", os.environ["SF_PLUGIN_VERSION"]).groups()
-            cache = Path("/data/.smart-fades-" + rev + ".zip")
-            url = "https://codeload.github.com/StefanWokusch/smart-fades-remote/zip/" + rev
-            raw = cache.read_bytes() if cache.exists() else urllib.request.urlopen(url, timeout=20).read(4194304)
-            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                root = "smart-fades-remote-" + rev + "/"
-                code = archive.read(root + "install.py")
-                if hashlib.sha256(code).hexdigest() != sha: raise ValueError("Invalid installer")
-                exec(code, dict(__name__="bootstrap", archive=archive, root=root, cache=cache, raw=raw))
+            data = Path("/data")
+            sha = "29723fad8b61774ca8bac80ecb129e5118238a9b07c5133fe561e9336aa56fc8"
+            cache = data / (".smart-fades-loader-" + sha)
+            code = cache.read_bytes() if cache.is_file() else b""
+            if hashlib.sha256(code).hexdigest() != sha:
+                url = "https://raw.githubusercontent.com/StefanWokusch/smart-fades-remote/7dce6a5b5d0b171647564ec999285c3b65d6b22f/bootstrap.py"
+                code = urllib.request.urlopen(url, timeout=15).read(65536)
+                if hashlib.sha256(code).hexdigest() != sha: raise ValueError("Invalid loader")
+                cache.write_bytes(code)
+            scope = {}
+            exec(code, scope)
+            scope["start"](data)
         except Exception as error:
             print("Smart Fades Remote unavailable:", error, flush=True)
         os.execv(sys.argv[1], sys.argv[1:])
@@ -28,7 +31,7 @@ services:
       - --cache-dir
       - /data/.cache
     environment:
-      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-a4e94f18f3cfd7547f306485ca9a3ccfd5c3214e:b70e0b6fbd48b940c9a92837b1de4855e054937413e6cf72ca89d04825696a9e}"
+      SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-latest}"
       TZ: Europe/Berlin
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
     networks:
@@ -73,7 +76,7 @@ services:
         - "traefik.http.services.musicassistant.loadbalancer.server.port=8095"
 
   smart-fades-laptop:
-    image: ghcr.io/stefanwokusch/smart-fades-worker:a4e94f18f3cfd7547f306485ca9a3ccfd5c3214e
+    image: ghcr.io/stefanwokusch/smart-fades-worker:file-v2
     environment:
       SF_SERVER: music-assistant
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}
@@ -93,7 +96,7 @@ services:
         order: stop-first
 
   smart-fades-ai:
-    image: ghcr.io/stefanwokusch/smart-fades-worker:a4e94f18f3cfd7547f306485ca9a3ccfd5c3214e
+    image: ghcr.io/stefanwokusch/smart-fades-worker:file-v2
     environment:
       SF_SERVER: music-assistant
       SF_TOKEN: ${SF_TOKEN:?Set SF_TOKEN in Portainer}

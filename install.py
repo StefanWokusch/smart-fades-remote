@@ -28,7 +28,7 @@ def install(archive, root, cache, raw):
     if checksum(files) != EXPECTED:
         raise ValueError("Plugin checksum mismatch")
 
-    cached = cache.exists()
+    cached = cache.exists() and cache.read_bytes() == raw
     if not cached:
         with tempfile.TemporaryDirectory(dir=cache.parent) as temp:
             path = Path(temp) / "download.zip"

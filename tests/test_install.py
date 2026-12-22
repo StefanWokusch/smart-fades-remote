@@ -1,9 +1,9 @@
 """Exercise the actual startup script without Docker or writes to the NAS."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import textwrap
@@ -14,8 +14,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 STACK = (ROOT / "docker-stack.yml").read_text(encoding="utf-8")
-PIN = re.search(r"SF_PLUGIN_VERSION: .*?([0-9a-f]{40}:[0-9a-f]{64})", STACK)[1]
-REV = PIN.split(":")[0]
+REV = "b" * 40
+PIN = REV + ":" + hashlib.sha256((ROOT / "install.py").read_bytes()).hexdigest()
+LOADER = (ROOT / "bootstrap.py").read_bytes()
+LABEL = "io.github.stefanwokusch.smart-fades.plugin"
 SCRIPT = textwrap.dedent(STACK.split("      - |\n", 1)[1].split("      - /usr/local", 1)[0])
 ARGS = ["/usr/local/bin/entrypoint.sh", "--data-dir", "/data", "--cache-dir", "/data/.cache"]
 FILES = ["__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py"]
@@ -32,6 +34,28 @@ def archive(rev=REV, corrupt=None):
     return raw.getvalue()
 
 
+def registry(pin, indexed=True):
+    """Minimal registry with content-addressed image metadata."""
+    responses = {}
+
+    def add(path, obj):
+        body = json.dumps(obj).encode()
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
+        responses[path + "/" + digest] = body
+        return digest
+
+    config = add("blobs", {"config": {"Labels": {LABEL: pin}}})
+    manifest = {"config": {"digest": config}}
+    if indexed:
+        manifest = {"manifests": [
+            {"platform": {"os": "unknown"}},
+            {"platform": {"os": "linux", "architecture": "amd64"},
+             "digest": add("manifests", manifest)},
+        ]}
+    responses["manifests/file-v2"] = json.dumps(manifest).encode()
+    return responses
+
+
 class Installation(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -45,21 +69,33 @@ class Installation(unittest.TestCase):
         (self.target / "manifest.json").write_bytes(b"stock")
         (self.target / "provider.py").write_bytes(b"stock")
 
-    def start(self, response=None, pin=PIN):
-        # Redirect only the persistent directory, leaving pathlib intact.
-        script = SCRIPT.replace('"/data/.smart-fades-"', repr(str(self.storage / ".smart-fades-")))
-        self.assertNotIn("/data/", script)
+    def start(self, response=None, pin=PIN, metadata=None, loader=LOADER):
+        script = SCRIPT.replace('Path("/data")', "Path(" + repr(str(self.storage)) + ")")
+        requests = []
+
+        def download(request, timeout):
+            url = request if isinstance(request, str) else request.full_url
+            if url.endswith("/bootstrap.py"):
+                return io.BytesIO(loader)
+            if url.startswith("https://ghcr.io/token?"):
+                if metadata is None:
+                    raise OSError("offline")
+                return io.BytesIO(b'{"token":"test"}')
+            if url.startswith("https://ghcr.io/v2/stefanwokusch/smart-fades-worker/"):
+                return io.BytesIO(metadata[url.split("smart-fades-worker/")[1]])
+            requests.append(url)
+            if response is None:
+                raise OSError("offline")
+            return io.BytesIO(response)
+
         with patch.dict(os.environ, SF_PLUGIN_VERSION=pin), \
                 patch.object(sys, "argv", ["-c", *ARGS]), \
                 patch("sysconfig.get_path", return_value=str(self.storage)), \
-                patch("urllib.request.urlopen") as get, patch("os.execv") as start:
-            if response is None:
-                get.side_effect = OSError("offline")
-            else:
-                get.return_value = io.BytesIO(response)
+                patch("urllib.request.urlopen", side_effect=download), patch("os.execv") as start:
             exec(script, {"__name__": "__main__"})
             start.assert_called_once_with(ARGS[0], ARGS)
-            return get.call_count
+            self.requests = requests
+            return len(requests)
 
     def verify(self):
         self.assertEqual(sorted(f.name for f in self.target.iterdir()), sorted(FILES))
@@ -93,8 +129,56 @@ class Installation(unittest.TestCase):
         self.assertEqual(self.start(), 1)
         self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
 
-    def test_pin(self):
-        self.assertEqual(hashlib.sha256((ROOT / "install.py").read_bytes()).hexdigest(), PIN.split(":")[1])
+    def test_stack(self):
+        self.assertIn('SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-latest}"', STACK)
+        self.assertEqual(STACK.count("smart-fades-worker:file-v2"), 2)
+        self.assertIn(hashlib.sha256(LOADER).hexdigest(), SCRIPT)
+        self.assertNotIn(PIN, STACK)
+
+    def test_latest_upgrade_and_offline(self):
+        self.assertEqual(self.start(archive(), "latest", registry(PIN)), 1)
+        self.assertTrue(self.requests[0].endswith("/zip/" + REV))
+        self.verify()
+        self.assertEqual(self.start(None, "latest", registry(PIN)), 0)
+        new = "a" * 40
+        newer = PIN.replace(REV + ":", new + ":")
+        self.assertEqual(self.start(archive(new), "latest", registry(newer, False)), 1)
+        self.assertTrue(self.requests[0].endswith("/zip/" + new))
+        self.verify()
+        self.original()
+        (self.storage / f".smart-fades-{REV}.zip").unlink()
+        self.assertEqual(self.start(None, "latest", loader=b""), 0)
+        self.verify()
+
+    def test_failed_upgrade_keeps_verified_version(self):
+        self.start(archive(), "latest", registry(PIN))
+        other = "a" * 40
+        newer = PIN.replace(REV + ":", other + ":")
+        for download, meta in [(None, registry(newer)), (archive(other, "install.py"), registry(newer)),
+                               (archive(other, "smart_fades/remote.py"), registry(newer)),
+                               (None, registry("broken"))]:
+            self.original()
+            self.start(download, "latest", meta)
+            self.verify()
+            self.assertEqual((self.storage / ".smart-fades-file-v2.last").read_text(), PIN)
+
+    def test_corrupt_metadata_and_loader(self):
+        meta = registry(PIN)
+        meta[next(key for key in meta if key.startswith("blobs/"))] += b" "
+        self.assertEqual(self.start(archive(), "latest", meta), 0)
+        self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
+        for path in self.storage.glob(".smart-fades-loader-*"):
+            path.write_bytes(b"invalid")
+        self.assertEqual(self.start(archive(), "latest", registry(PIN), loader=b"invalid"), 0)
+        self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
+
+    def test_corrupt_archive_recovers(self):
+        self.start(archive(), "latest", registry(PIN))
+        (self.storage / f".smart-fades-{REV}.zip").write_bytes(b"broken")
+        self.assertEqual(self.start(archive(), "latest", registry(PIN)), 1)
+        self.original()
+        self.start(None, "latest")
+        self.verify()
 
 
 if __name__ == "__main__":
