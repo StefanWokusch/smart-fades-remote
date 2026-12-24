@@ -36,8 +36,8 @@ class PartyTest(unittest.IsolatedAsyncioTestCase):
         self.mass = mass = Mock()
         mass.command_handlers = {}
         mass.register_api_command = MusicAssistant.register_api_command.__get__(mass)
-        mass.player_queues.all_queues.return_value = (q,)
-        mass.player_queues.get_queue.return_value = q
+        mass.players.all_players.return_value = [SimpleNamespace(player_id="speaker", name="Wohnzimmer")]
+        mass.player_queues.get_player_active_queue.return_value = q
         self.analysis = mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=self.data)
         with patch.object(ucc_party_bridge.UCCPartyBridge, "_set_log_level_from_config"):
             self.plugin = await ucc_party_bridge.setup(mass, manifest, Mock())
@@ -50,9 +50,18 @@ class PartyTest(unittest.IsolatedAsyncioTestCase):
         await self.plugin.unload()
         self.assertFalse(self.mass.command_handlers)
 
+    async def test_outputs(self):
+        handler = self.mass.command_handlers["ucc_party_bridge/outputs"]
+        self.assertTrue(handler.authenticated)
+        self.assertEqual(handler.required_scope, Scope.PLAYERS_READ)
+        self.assertEqual(await self.plugin.get_outputs(), {
+            "version": 1, "outputs": [{"id": "speaker", "name": "Wohnzimmer"}],
+        })
+        self.mass.players.all_players.assert_called_once_with(return_unavailable=False)
+
     async def test_preview(self):
         with patch("time.time", return_value=self.queue.elapsed_time_last_updated):
-            result = await self.plugin.get_preview("Wohnzimmer")
+            result = await self.plugin.get_preview("speaker")
         self.assertEqual(result["positionMs"], 3250)
         self.assertEqual(result["untilMs"], 13250)
         self.assertEqual(result["beats"][-1], 13000)
@@ -69,19 +78,22 @@ class PartyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_character_without_beats(self):
         self.analysis.return_value = AudioAnalysisData(arousal=0.65)
-        result = await self.plugin.get_preview("id1")
+        result = await self.plugin.get_preview("speaker")
         self.assertEqual(result["character"]["arousal"], 0.65)
         self.assertEqual(result["beats"], [])
         self.assertEqual(result["downbeats"], [])
         self.assertIn("loudness_analysis", self.analysis.await_args.kwargs["priority"])
 
     async def test_changes(self):
-        self.assertEqual((await self.plugin.get_preview("other"))["state"], "unknownRoom")
+        active = self.mass.player_queues.get_player_active_queue
+        active.return_value = None
+        self.assertEqual((await self.plugin.get_preview("other"))["state"], "idle")
+        active.return_value = self.queue
         self.queue.state = PlaybackState.PAUSED
-        self.assertEqual((await self.plugin.get_preview("id1"))["state"], "paused")
+        self.assertEqual((await self.plugin.get_preview("speaker"))["state"], "paused")
         self.analysis.assert_not_awaited()
         self.queue.state = PlaybackState.PLAYING
         self.analysis.return_value = None
-        self.assertEqual((await self.plugin.get_preview("id1"))["state"], "missing")
-        self.mass.player_queues.get_queue.side_effect = (self.queue, None)
-        self.assertEqual((await self.plugin.get_preview("id1"))["state"], "changed")
+        self.assertEqual((await self.plugin.get_preview("speaker"))["state"], "missing")
+        active.side_effect = (self.queue, SimpleNamespace(queue_id="another-group"))
+        self.assertEqual((await self.plugin.get_preview("speaker"))["state"], "changed")

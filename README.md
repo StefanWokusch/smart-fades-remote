@@ -15,12 +15,17 @@ Sonic Analysis verwendet Version 1.
 Nach dem Update im MA-Marktplatz **UCC Party Bridge** hinzufügen. Das Plugin benötigt
 keinen eigenen Port, keine Worker und keine Zugangsdaten zu UCC. Aktiviere Smart
 Fades für Beat und Taktanfang sowie optional Sonic Analysis für die Stimmung.
-Ein MA-Benutzer mit Leserecht für die gewünschte Warteschlange genügt.
+Aktualisiere auch das UCC-Modul **Party Music Assistant**. Trage dort die
+MA-WebSocket-Adresse (`url`, z. B. `wss://music.example.org/ws`) und den
+persönlichen MA-Token (`token`) mit Leserechten für Geräte und Warteschlangen ein.
 
-Nach der Anmeldung am MA-WebSocket `/ws` liest UCC alle fünf Sekunden
-`ucc_party_bridge/preview` mit dem Argument `room` (Queue-ID oder eindeutiger
-Anzeigename). Bei `queue_updated` und `queue_time_updated` fragt es sofort
-erneut ab. Der Befehl prüft die Berechtigungen der aktuellen Sitzung und liefert
+Beim Öffnen der Partyseite verbindet sich UCC mit dem MA-WebSocket. Der Befehl
+`ucc_party_bridge/outputs` liefert die verfügbaren, freigegebenen Geräte.
+Wähle im Browser unter **Musikquelle → Music Assistant** das Wiedergabegerät
+und stelle den Lichtversatz dort live ein. UCC fragt für das ausgewählte Gerät
+alle fünf Sekunden `ucc_party_bridge/preview` mit dessen `player_id` ab.
+Bei `queue_updated` und `queue_time_updated` fragt es sofort erneut ab.
+Die Bridge folgt bei Gruppen der aktiven Wiedergabe. Sie liefert
 eine Zehn-Sekunden-Vorschau des aktiven Titels, keine Audiodaten. Die Zeitwerte
 in Millisekunden beziehen sich auf die Mediendatei. Bei einem Wechsel während
 der Abfrage fordert der Status `changed` den Client zum erneuten Abruf auf.

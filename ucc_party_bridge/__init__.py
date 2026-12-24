@@ -1,4 +1,4 @@
-"""Read-only, room-scoped timing data for UCC. No access to audio or lights."""
+"""Read-only, player-scoped timing data for UCC. No access to audio or lights."""
 from bisect import bisect_left, bisect_right
 from math import ceil
 from time import monotonic
@@ -55,38 +55,46 @@ def preview(data, duration, position, speed):
 class UCCPartyBridge(PluginProvider):
     """Use MA's existing authenticated command transport and queue permissions."""
 
-    _unregister = None
+    _unregister = ()
 
     async def handle_async_init(self):
-        self._unregister = self.mass.register_api_command(
-            "ucc_party_bridge/preview", self.get_preview, required_scope=Scope.QUEUES_READ
+        outputs = self.mass.register_api_command(
+            "ucc_party_bridge/outputs", self.get_outputs, required_scope=Scope.PLAYERS_READ
         )
+        try:
+            preview_command = self.mass.register_api_command(
+                "ucc_party_bridge/preview", self.get_preview, required_scope=Scope.QUEUES_READ
+            )
+        except Exception:
+            outputs()
+            raise
+        self._unregister = (preview_command, outputs)
 
     async def unload(self, is_removed=False):
-        if self._unregister:
-            self._unregister()
-            self._unregister = None
+        for unregister in self._unregister:
+            unregister()
+        self._unregister = ()
         await super().unload(is_removed)
 
-    def _queue(self, room):
-        queues = self.mass.player_queues
-        allowed = queues.all_queues()
-        if any(q.queue_id == room for q in allowed):
-            return queues.get_queue(room)
-        matches = [q.queue_id for q in allowed if q.display_name == room]
-        return queues.get_queue(matches[0]) if len(matches) == 1 else None
+    async def get_outputs(self) -> dict:
+        """Expose only the permitted, available players' stable IDs and display names."""
+        return {"version": 1, "outputs": [
+            {"id": player.player_id, "name": player.name}
+            for player in self.mass.players.all_players(return_unavailable=False)
+        ]}
 
-    async def get_preview(self, room: str) -> dict:
-        """Return at most ten seconds ahead for one permitted queue ID or unique name."""
+    async def get_preview(self, player_id: str) -> dict:
+        """Follow the selected player's actual output, including group playback."""
         started = monotonic()
         result = {"version": 1}
 
         def reply(state):
             return {**result, "state": state, "processingMs": (monotonic() - started) * 1000}
 
-        queue = self._queue(room)
+        active = self.mass.player_queues.get_player_active_queue
+        queue = active(player_id)
         if queue is None:
-            return reply("unknownRoom")
+            return reply("idle")
         result["queueId"] = queue.queue_id
         item = queue.current_item
         if queue.state != PlaybackState.PLAYING or not queue.active or not item:
@@ -99,8 +107,8 @@ class UCCPartyBridge(PluginProvider):
             priority=("smart_fades", "sonic_analysis", "loudness_analysis"),
         )
         # An awaited lookup can straddle a seek, skip or change of permissions.
-        current = self.mass.player_queues.get_queue(queue.queue_id)
-        if (not current or not current.active or current.state != PlaybackState.PLAYING
+        current = active(player_id)
+        if (not current or current.queue_id != queue.queue_id or not current.active or current.state != PlaybackState.PLAYING
                 or not current.current_item or current.current_item.queue_item_id != item.queue_item_id):
             return reply("changed")
         if not data or not (data.beats or data.downbeats or data.rms_energy
