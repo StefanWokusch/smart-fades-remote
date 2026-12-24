@@ -1,13 +1,14 @@
-# Smart Fades Remote
+# Smart Fades Remote und Sonic Analysis Remote
 
 Ein Swarm-Stack für Music Assistant und zwei skalierbare Worker-Dienste. Das offizielle
 Server-Image bleibt updatefähig. Beim Start liest der Server die Plugin-Version
 aus den öffentlichen Metadaten von `smart-fades-worker:file-v2`. Er lädt das
 passende Archiv von GitHub, prüft es und speichert es unter
-`/data/.smart-fades-<Commit>.zip`. Er ersetzt nur den Provider `smart_fades`
+`/data/.smart-fades-<Commit>.zip`. Er ersetzt die Provider `smart_fades` und `sonic_analysis`
 im Container und ruft anschließend den originalen Startbefehl auf.
 Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
-2.11.1 mit Python 3.14 ausgelegt. Das Datenformat der Analyse bleibt bei Version 3.
+2.11.1 mit Python 3.14 ausgelegt. Smart Fades verwendet weiterhin Analyseversion 3,
+Sonic Analysis verwendet Version 1.
 
 ## In Portainer einrichten
 
@@ -30,6 +31,31 @@ Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
    Bei einer bereits angepassten Datei mit eingetragenen Werten entfallen diese fünf Variablen.
 5. Aktiviere **Smart Fades Remote** unter Audioanalyse und wähle Smart Fades
    als Überblendmodus. Wähle mindestens die mittlere Puffergröße.
+
+## Ähnliche Titel mit Sonic finden (optional)
+
+1. Aktualisiere die Worker und den Music-Assistant-Dienst wie unten beschrieben.
+   Lasse **Smart Fades Remote** aktiviert. Es nimmt die Verbindung der Worker an.
+2. Aktiviere unter **Audioanalyse** den Anbieter **Sonic Analysis Remote**.
+   Eine vorhandene Konfiguration für `sonic_analysis` verwendet nach dem Update
+   bereits den neuen Anbieter. Im Worker-Log erscheint `Starting job … (sonic_analysis)`.
+3. Aktiviere unter **Plugins** den Anbieter **Sonic Similarity**. Beginne mit
+   der Standardsuche nach Klangeigenschaften (Traits). Wenn der Index anfangs
+   leer ist, lasse ihn nach der Analyse neu aufbauen. Der optionale Character-Index
+   nutzt die ebenfalls gespeicherten CLAP-Daten. Lasse die KI-Textsuche auf
+   dem NAS ausgeschaltet. Sie würde ihr eigenes Modell auf dem Server laden.
+
+Für Sonic ist kein zusätzlicher Dienst, Port oder Schlüssel erforderlich.
+Aktuelle Worker wechseln bei Bedarf zwischen beiden Warteschlangen. Frühere
+`file-v2`-Worker bearbeiten weiterhin ausschließlich Smart Fades.
+Jede Analyse liest die Datei separat. Bereits vorhandene Smart-Fades-Ergebnisse
+bleiben erhalten. Die Ähnlichkeitssuche und ihr Index laufen auf dem Server.
+
+Beim ersten Sonic-Auftrag lädt der Worker das CLAP-Modell von Hugging Face
+und speichert es unter `/models/huggingface` im vorhandenen Volume. Jede Replik
+benötigt zusätzlichen Arbeitsspeicher. Starte mit einer Replik je aktivem Rechner.
+Falls der Modelldownload scheitert, pausiert die Replik Sonic für fünf Minuten
+und nimmt weiter Smart-Fades-Aufträge an.
 
 ## Umstieg und Skalierung
 
@@ -63,7 +89,7 @@ beide Seiten mit dem gemeinsamen Schlüssel. Es wird kein Port für Worker auf
 dem Host veröffentlicht. Das Plugin protokolliert die Anmeldung. Im Log des
 Workers erscheinen `Registered with`, `Starting job` und `Sent analysis`.
 
-Jede freie Replik fordert einen Titel an. Für Smart Fades liest Music Assistant
+Jede freie Replik fordert einen Titel an. Für beide Analysen liest Music Assistant
 die Originaldatei über den lokalen Musikanbieter und sendet sie in Blöcken
 von bis zu 256 KiB. Unterstützt sind lokale, einzelne Dateien mit 1 bis 1800
 Sekunden Laufzeit und höchstens 2 GiB. Das Plugin kann alle Repliken gleichzeitig
@@ -114,7 +140,7 @@ Diese ändert sich nur bei Änderungen am Updater selbst. Im Modus `latest`
 vertraut der Server dem Herausgeber des öffentlichen Worker-Images.
 Das Image-Label `io.github.stefanwokusch.smart-fades.plugin` liefert
 Git-Commit und SHA-256 des Installationsskripts. Der Updater prüft das Skript,
-der Installer zusätzlich die fünf Providerdateien. Der Server lädt keine
+der Installer zusätzlich die sieben Providerdateien. Der Server lädt keine
 Image-Layer des Workers herunter.
 
 Wenn der Abruf oder die Prüfung scheitert, verwendet der Updater das zuletzt
@@ -125,7 +151,7 @@ Für einen gezielten Rollback setze `SF_PLUGIN_VERSION` auf `<Commit>:<SHA-256>`
 und beide Worker-Tags auf denselben Commit.
 
 Prüfe nach größeren Updates den Startbefehl und die Schnittstellen des offiziellen
-Images. Zum Rückbau deaktiviere das Plugin und entferne `entrypoint`, `command`,
+Images. Zum Rückbau deaktiviere beide Remote-Anbieter und entferne `entrypoint`, `command`,
 die Worker und die SF-Variablen aus demselben Stack.
 
 Für eine neue Plugin-Version aktualisiere nach Änderungen an den Providerdateien
@@ -135,6 +161,6 @@ ins Image ein und aktualisiert nach den Tests den Tag `file-v2`.
 `python tests/test_install.py` prüft die Startlogik mit temporären Dateien.
 
 GitHub Actions prüft die Swarm-Datei, die Auftragsverteilung beim Skalieren und Trennen, TLS und den
-Ablauf mit zwei synthetischen FLAC-Dateien einschließlich einer Überblendung
+Ablauf mit zwei synthetischen FLAC-Dateien einschließlich der Sonic-Ähnlichkeitssuche und einer Überblendung
 bei unerreichbaren Workern. Der Workflow veröffentlicht nur das Worker-Image
 in GHCR. Das Deployment erfolgt separat in Portainer.

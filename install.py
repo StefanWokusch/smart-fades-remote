@@ -1,14 +1,19 @@
 """Install this release from the in-memory GitHub archive. Runs before Music Assistant."""
 from hashlib import sha256
+from os.path import ismount
 from pathlib import Path
 import shutil
 import sysconfig
 import tempfile
 
 
-NAMES = ("__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py")
-# Digest of the five provider files, independent of GitHub ZIP compression.
-EXPECTED = "ab00d66d44d0b0b1c68ca806ace419da9e8676c2b042a76bf17d2e5b34cb2941"
+PROVIDERS = {
+    "smart_fades": ("__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py"),
+    "sonic_analysis": ("__init__.py", "manifest.json"),
+}
+NAMES = tuple(f"{domain}/{name}" for domain, names in PROVIDERS.items() for name in names)
+# Digest of both provider packages, independent of GitHub ZIP compression.
+EXPECTED = "c6a766cf1c5780f212b99c7cc163f45bb77a8809cb192c7508b4fa11fab26882"
 
 
 def checksum(files):
@@ -16,12 +21,14 @@ def checksum(files):
 
 
 def install(archive, root, cache, raw):
-    target = Path(sysconfig.get_path("purelib")) / "music_assistant/providers/smart_fades"
-    if target.is_mount() or not (target / "manifest.json").is_file():
-        raise RuntimeError("Missing or mounted Smart Fades provider")
+    base = Path(sysconfig.get_path("purelib")) / "music_assistant/providers"
+    for domain in PROVIDERS:
+        target = base / domain
+        if ismount(target) or not (target / "manifest.json").is_file():
+            raise RuntimeError(f"Missing or mounted {domain} provider")
     files = {}
     for name in NAMES:
-        info = archive.getinfo(root + "smart_fades/" + name)
+        info = archive.getinfo(root + name)
         if info.file_size > 524288:
             raise ValueError("Oversized plugin file")
         files[name] = archive.read(info)
@@ -37,18 +44,29 @@ def install(archive, root, cache, raw):
 
     # Stage outside the scanned providers directory. OverlayFS may require
     # a copy instead of a directory rename for files in the original image.
-    with tempfile.TemporaryDirectory(dir=target.parent.parent) as temp:
+    with tempfile.TemporaryDirectory(dir=base.parent) as temp:
         new, old = Path(temp) / "new", Path(temp) / "old"
-        new.mkdir()
+        old.mkdir()
+        (new / "smart_fades").mkdir(parents=True)
+        # Sonic Similarity optionally imports the stock vendored CLAP text encoder.
+        shutil.copytree(base / "sonic_analysis", new / "sonic_analysis",
+                        ignore=shutil.ignore_patterns("__pycache__"))
         for name, body in files.items():
             (new / name).write_bytes(body)
-        shutil.move(str(target), str(old))
+        moved = []
         try:
-            new.rename(target)
+            for domain in PROVIDERS:
+                shutil.move(str(base / domain), str(old / domain))
+                moved.append(domain)
+                (new / domain).rename(base / domain)
         except Exception:
-            old.rename(target)
+            for domain in reversed(moved):
+                if (base / domain).exists():
+                    (base / domain).rename(new / domain)
+                (old / domain).rename(base / domain)
             raise
-    print("Smart Fades Remote installed from", "cache" if cached else "GitHub", root, flush=True)
+    print("Smart Fades Remote + Sonic Analysis Remote installed from",
+          "cache" if cached else "GitHub", root, flush=True)
 
 
 if __name__ == "bootstrap":
@@ -57,7 +75,7 @@ elif __name__ == "__main__":
     # Maintainer check. Produces the release pin without installing anything.
     import subprocess
     folder = Path(__file__).parent
-    actual = checksum({name: (folder / "smart_fades" / name).read_bytes() for name in NAMES})
+    actual = checksum({name: (folder / name).read_bytes() for name in NAMES})
     if actual != EXPECTED:
         raise SystemExit("Set EXPECTED to " + actual)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=folder, text=True).strip()

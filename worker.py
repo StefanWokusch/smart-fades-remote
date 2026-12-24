@@ -5,50 +5,79 @@ import os
 import random
 import socket
 import tempfile
+import time
 from types import SimpleNamespace
 
 from smart_fades.transport import (
     ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_SECONDS, PORT, PROTOCOL, RATE, VERSION,
-    close, read_frame, receive, send, tls_context,
+    SONIC_VERSION, close, read_frame, receive, send, tls_context,
 )
 
 LOGGER = logging.getLogger("smart_fades.worker")
 
 
-async def analyzer():
+async def analyzer(domain="smart_fades"):
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.enums import ProviderType
     from music_assistant_models.provider import ProviderManifest
     from music_assistant.helpers.util import verify_system_meets_requirements
-    await verify_system_meets_requirements(
-        feature_name="Smart Fades", min_memory_gb=4, min_cpu_cores=2, require_ml_inference=True
-    )
-    import torch
-    from music_assistant.providers.smart_fades.provider import SmartFadesProvider
-    if SmartFadesProvider.analysis_version != VERSION:
+    if domain == "smart_fades":
+        await verify_system_meets_requirements(
+            feature_name="Smart Fades", min_memory_gb=4, min_cpu_cores=2, require_ml_inference=True
+        )
+        import torch
+        from music_assistant.providers.smart_fades.provider import SmartFadesProvider
+        provider_type, version = SmartFadesProvider, VERSION
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(1)
+    elif domain == "sonic_analysis":
+        # Always started after the worker's initial CPU check and torch setup.
+        from music_assistant.providers.sonic_analysis import SonicAnalysisProvider
+        provider_type, version = SonicAnalysisProvider, SONIC_VERSION
+    else:
+        raise ValueError("Unknown analyzer")
+    if provider_type.analysis_version != version:
         raise RuntimeError("Unsupported analyzer version. Use the specified worker image.")
-    torch.set_num_threads(2)
-    torch.set_num_interop_threads(1)
     # Only the analysis hooks run here. MA's database and playback never run on the worker.
     controller = SimpleNamespace(analysis_semaphore=asyncio.Semaphore(2),
                                  playback_active=lambda: False)
-    mass = SimpleNamespace(cache=None, streams=SimpleNamespace(audio_analysis=controller))
-    base = dict(type=ProviderType.AUDIO_ANALYSIS, domain="smart_fades")
-    provider = SmartFadesProvider(
-        mass, ProviderManifest(**base, name="Smart Fades", description="", codeowners=[]),
-        ProviderConfig(**base, values={}, instance_id="smart_fades"), set(),
+    mass = SimpleNamespace(cache=None, streams=SimpleNamespace(audio_analysis=controller),
+                           create_task=asyncio.create_task)
+    base = dict(type=ProviderType.AUDIO_ANALYSIS, domain=domain)
+    provider = provider_type(
+        mass, ProviderManifest(**base, name=domain, description="", codeowners=[]),
+        ProviderConfig(**base, values={}, instance_id=domain), set(),
     )
     await provider._load_models()
     return provider
 
 
-def audio_input():
+class SonicEngine:
+    """Lazily load once per replica. Keep pulls for Smart Fades alive on model errors."""
+
+    def __init__(self):
+        self.provider = None
+        self.retry_at = 0
+
+    async def get(self):
+        if self.provider is None:
+            LOGGER.info("Loading Sonic Analysis model")
+            try:
+                self.provider = await analyzer("sonic_analysis")
+            except Exception:
+                self.retry_at = time.monotonic() + 300
+                LOGGER.exception("Sonic model unavailable, pausing Sonic pulls for 5 minutes")
+                raise
+        return self.provider
+
+
+def audio_input(duration):
     from music_assistant_models.enums import ContentType
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
 
     fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE, bit_depth=16, channels=1)
-    return StreamDetails(provider="remote", item_id="audio", audio_format=fmt), fmt
+    return StreamDetails(provider="remote", item_id="audio", audio_format=fmt, duration=duration), fmt
 
 
 async def receive_file(reader, source):
@@ -139,7 +168,9 @@ async def decode(engine, job, source, duration):
 
 
 async def analyze_file(engine, job, source, duration):
-    details, fmt = audio_input()
+    if isinstance(engine, SonicEngine):
+        engine = await engine.get()
+    details, fmt = audio_input(duration)
     try:
         if not await engine._start_analysis(job, details, fmt):
             raise RuntimeError("Could not start analyzer")
@@ -176,11 +207,17 @@ async def analyze(engine, job, reader, writer, duration):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-    await send(writer, "result", job=job, bytes=size, pcm_bytes=count, analysis=data)
+    try:
+        await send(writer, "result", job=job, bytes=size, pcm_bytes=count, analysis=data)
+    except ValueError as exc:
+        # A non-finite score must not cause a reconnect and an immediate retry loop.
+        LOGGER.warning("Invalid analysis for %s: %s", job, exc)
+        await send(writer, "failed", job=job, decode=False)
+        return
     LOGGER.info("Sent analysis for %s (%.1fs of audio)", job, count / CHUNK)
 
 
-async def session(engine, context, host, port=PORT):
+async def session(engine, context, host, port=PORT, *, sonic=None):
     async with asyncio.timeout(15):
         reader, writer = await asyncio.open_connection(host, port, ssl=context,
                                                        ssl_shutdown_timeout=3)
@@ -191,16 +228,21 @@ async def session(engine, context, host, port=PORT):
             raise ValueError("Incompatible server")
         LOGGER.info("Registered with %s:%d, waiting for tracks", host, port)
         while True:
-            await send(writer, "ready")
+            capable = sonic is not None and time.monotonic() >= sonic.retry_at
+            await send(writer, "ready", sonic_version=SONIC_VERSION if capable else None)
             msg = await receive(reader, timeout=120)
             if msg["type"] == "wait":
                 await asyncio.sleep(min(30, max(0.1, msg["seconds"])))
                 continue
             if msg["type"] != "job":
                 raise ValueError("Expected a job")
-            LOGGER.info("Starting job %s", msg["job"])
+            domain = msg.get("domain", "smart_fades")  # original file-v2 server
+            if domain != "smart_fades" and not (domain == "sonic_analysis" and capable):
+                raise ValueError("Unsupported analysis request")
+            selected = sonic if domain == "sonic_analysis" else engine
+            LOGGER.info("Starting job %s (%s)", msg["job"], domain)
             async with asyncio.timeout(1500):
-                await analyze(engine, msg["job"], reader, writer, msg["duration"])
+                await analyze(selected, msg["job"], reader, writer, msg["duration"])
     finally:
         await close(writer)
 
@@ -210,9 +252,10 @@ async def main():
     host = os.environ.get("SF_SERVER", "music-assistant")
     LOGGER.info("Preparing analyzer for %s:%d", host, PORT)
     engine = await analyzer()
+    sonic = SonicEngine()
     while True:
         try:
-            await session(engine, context, host)
+            await session(engine, context, host, sonic=sonic)
         except (OSError, EOFError) as exc:
             LOGGER.warning("Connection to %s interrupted (%s), reconnecting", host, exc)
         except Exception:

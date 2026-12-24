@@ -26,7 +26,8 @@ FILES = ["__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.
 def archive(rev=REV, corrupt=None):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
-        for name in ["install.py", *["smart_fades/" + f for f in FILES]]:
+        for name in ["install.py", *["smart_fades/" + f for f in FILES],
+                     "sonic_analysis/__init__.py", "sonic_analysis/manifest.json"]:
             data = (ROOT / name).read_bytes()
             if name == corrupt:
                 data += b"\nraise Exception('tamper')\n"
@@ -62,9 +63,13 @@ class Installation(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.storage = Path(temp.name)
         self.target = self.storage / "music_assistant/providers/smart_fades"
+        self.sonic = self.target.parent / "sonic_analysis"
         self.original()
 
     def original(self):
+        self.sonic.mkdir(parents=True, exist_ok=True)
+        (self.sonic / "manifest.json").write_bytes(b"stock")
+        (self.sonic / "vendored_clap.py").write_bytes(b"stock helper")
         self.target.mkdir(parents=True, exist_ok=True)
         (self.target / "manifest.json").write_bytes(b"stock")
         (self.target / "provider.py").write_bytes(b"stock")
@@ -98,6 +103,9 @@ class Installation(unittest.TestCase):
             return len(requests)
 
     def verify(self):
+        for name in ("__init__.py", "manifest.json"):
+            self.assertEqual((self.sonic / name).read_bytes(), (ROOT / "sonic_analysis" / name).read_bytes())
+        self.assertEqual((self.sonic / "vendored_clap.py").read_bytes(), b"stock helper")
         self.assertEqual(sorted(f.name for f in self.target.iterdir()), sorted(FILES))
         for name in FILES:
             self.assertEqual((self.target / name).read_bytes(), (ROOT / "smart_fades" / name).read_bytes())
@@ -120,10 +128,23 @@ class Installation(unittest.TestCase):
         self.verify()
 
     def test_invalid_installer_and_provider(self):
-        for name in ["install.py", "smart_fades/remote.py"]:
+        for name in ["install.py", "smart_fades/remote.py", "sonic_analysis/__init__.py"]:
             self.start(archive(corrupt=name))
             self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
             self.assertFalse(list(self.storage.glob("*.zip")))
+
+    def test_second_provider_failure_restores_both(self):
+        rename = Path.rename
+        def fail_second(path, dest):
+            if path.parent.name == "new" and path.name == "sonic_analysis":
+                raise OSError("Unable to install Sonic")
+            return rename(path, dest)
+        with patch.object(Path, "rename", fail_second):
+            self.start(archive())
+        for folder in (self.sonic, self.target):
+            self.assertEqual((folder / "manifest.json").read_bytes(), b"stock")
+        self.assertTrue((self.target / "provider.py").exists())
+        self.assertTrue((self.sonic / "vendored_clap.py").exists())
 
     def test_missing_download_starts_original(self):
         self.assertEqual(self.start(), 1)

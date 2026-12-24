@@ -1,0 +1,11 @@
+{
+  "type": "audio_analysis",
+  "domain": "sonic_analysis",
+  "name": "Sonic Analysis Remote",
+  "description": "Analyze local files for Sonic Similarity on Smart Fades Remote workers. Enable Smart Fades Remote first.",
+  "codeowners": ["@StefanWokusch"],
+  "requirements": [],
+  "multi_instance": false,
+  "builtin": false,
+  "icon": "pulse"
+}

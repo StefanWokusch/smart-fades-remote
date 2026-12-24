@@ -18,7 +18,7 @@ from . import SUPPORTED_FEATURES
 from .dispatch import PullQueue
 from .transport import (
     ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_RESULT, MAX_SECONDS, PORT, PROTOCOL, VERSION,
-    close, receive, send, tls_context, write_frame,
+    SONIC_VERSION, close, receive, send, tls_context, write_frame,
 )
 
 SOURCE_RETRY_SECONDS = 3600
@@ -38,11 +38,46 @@ async def setup(mass, manifest, config, *, auto_setup=False):
     return provider
 
 
-class RemoteSmartFades(AudioAnalysisProvider):
+class RemoteAnalysis(AudioAnalysisProvider):
+    """Local-file queue with no inference or playback tap on the server."""
+
+    max_analysis_duration = MAX_SECONDS
+
+    async def start_analysis(self, session_id, streamdetails, audio_format):
+        return False
+
+    async def _start_analysis(self, session_id, streamdetails, audio_format):
+        return False
+
+    async def process_pcm_chunk(self, session_id, pcm_chunk):
+        pass
+
+    async def _finalize(self, session_id):
+        return None
+
+    async def _fetch(self):
+        aa = self.mass.streams.audio_analysis
+        rows = await aa._find_candidates_missing_analysis(
+            {self.domain: self.analysis_version}, limit=0
+        )
+        self.logger.debug("%s: %d pending", self.domain, len(rows))
+        return rows
+
+
+class RemoteSonic(RemoteAnalysis):
+    """The Smart Fades listener routes capable workers to this optional queue."""
+
+    analysis_version = SONIC_VERSION
+
+    async def handle_async_init(self):
+        await super().handle_async_init()
+        self._queue = PullQueue(self._fetch)
+
+
+class RemoteSmartFades(RemoteAnalysis):
     """Keep smart playback available independently of worker uptime."""
 
     analysis_version = VERSION
-    max_analysis_duration = MAX_SECONDS
     _server = None
 
     async def handle_async_init(self):
@@ -80,25 +115,6 @@ class RemoteSmartFades(AudioAnalysisProvider):
         await self._stop()
         await super().unload(is_removed)
 
-    # Only local files requested through the pull queue are sent to a worker.
-    async def start_analysis(self, session_id, streamdetails, audio_format):
-        return False
-
-    async def _start_analysis(self, session_id, streamdetails, audio_format):
-        return False
-
-    async def process_pcm_chunk(self, session_id, pcm_chunk):
-        pass
-
-    async def _finalize(self, session_id):
-        return None
-
-    async def _fetch(self):
-        aa = self.mass.streams.audio_analysis
-        rows = await aa._find_candidates_missing_analysis({self.domain: VERSION}, limit=0)
-        self.logger.debug("Smart Fades Remote: %d pending", len(rows))
-        return rows
-
     def _accept(self, reader, writer):
         if self._stopping:
             writer.close()
@@ -120,10 +136,26 @@ class RemoteSmartFades(AudioAnalysisProvider):
             name = str(hello.get("name", "worker"))[:80]
             await send(writer, "registered", protocol=PROTOCOL)
             self.logger.info("Smart Fades worker %r registered", name)
+            prefer_sonic = False
             while not self._stopping:
-                if (await receive(reader))["type"] != "ready":
+                pull = await receive(reader)
+                if pull["type"] != "ready":
                     raise ValueError("Expected a worker pull")
-                await self._job(reader, writer, name)
+                providers = [self]
+                if pull.get("sonic_version") == SONIC_VERSION:
+                    sonic = self.mass.get_provider("sonic_analysis")
+                    if isinstance(sonic, RemoteSonic) and sonic.available:
+                        providers.append(sonic)
+                        if prefer_sonic:
+                            providers.reverse()
+                for provider in providers:
+                    key = await provider._queue.claim()
+                    if key is not None:
+                        await self._job(reader, writer, name, provider, key)
+                        prefer_sonic = provider is self
+                        break
+                else:
+                    await send(writer, "wait", seconds=10)
         except (OSError, EOFError, ValueError) as exc:
             self.logger.info("Smart Fades worker %r disconnected: %s", name, exc)
         except Exception:
@@ -131,26 +163,22 @@ class RemoteSmartFades(AudioAnalysisProvider):
         finally:
             await close(writer)
 
-    async def _job(self, reader, writer, name):
-        key = None
+    async def _job(self, reader, writer, name, provider, key):
+        queue = provider._queue
         retry = True
         delay = 0
         try:
-            key = await self._queue.claim()
-            if key is None:
-                await send(writer, "wait", seconds=10)
-                return
             instance, item = key
             job = uuid.uuid4().hex
             started = False
             try:
                 async with asyncio.timeout(60):
-                    source, details = await self._details(instance, item)
+                    source, details = await self._details(instance, item, provider)
                 if details is None:
                     retry = False
                     await send(writer, "wait", seconds=0.1)
                     return
-                await send(writer, "job", job=job, duration=details.duration)
+                await send(writer, "job", job=job, duration=details.duration, domain=provider.domain)
                 started = True
                 async with asyncio.timeout(600):
                     sent = await self._stream_file(writer, details)
@@ -173,9 +201,9 @@ class RemoteSmartFades(AudioAnalysisProvider):
                         break
             if msg["type"] == "failed":
                 retry = False
-                delay = self._queue.decode_delay(key) if msg.get("decode") is True else SOURCE_RETRY_SECONDS
-                self.logger.warning("Worker %r could not analyze %s/%s (job %s), retry in %ds",
-                                    name, instance, item, job, delay)
+                delay = queue.decode_delay(key) if msg.get("decode") is True else SOURCE_RETRY_SECONDS
+                self.logger.warning("%s worker %r could not analyze %s/%s (job %s), retry in %ds",
+                                    provider.domain, name, instance, item, job, delay)
                 return
             if msg["type"] != "result" or msg.get("bytes") != sent:
                 raise ValueError("Incomplete worker result")
@@ -183,19 +211,32 @@ class RemoteSmartFades(AudioAnalysisProvider):
             if (type(decoded) is not int or decoded % 2 or not CHUNK <= decoded <= MAX_SECONDS * CHUNK
                     or abs(decoded / CHUNK - details.duration) > 2):
                 raise ValueError("Invalid decoded duration")
-            analysis = validate(msg["analysis"], decoded / CHUNK)
+            if provider is self:
+                analysis = validate(msg["analysis"], decoded / CHUNK)
+            else:
+                if self.mass.get_provider(provider.domain) is not provider or not provider.available:
+                    retry = False
+                    return
+                try:
+                    analysis = validate_sonic(msg.get("analysis"), decoded / CHUNK)
+                except ValueError as exc:
+                    retry = False
+                    delay = SOURCE_RETRY_SECONDS
+                    self.logger.warning("Rejected Sonic result for %s/%s (job %s), retry in %ds: %s",
+                                        instance, item, job, delay, exc)
+                    return
             if self.mass.get_provider(instance) is source and source.available:
                 await self.mass.streams.audio_analysis.set_audio_analysis(
                     item_id=item, provider_instance_id_or_domain=instance,
-                    aa_provider_domain=self.domain, analysis=analysis, analysis_version=VERSION,
+                    aa_provider_domain=provider.domain, analysis=analysis,
+                    analysis_version=provider.analysis_version,
                 )
                 self.logger.debug("Analyzed %s via %r", item, name)
             retry = False
         finally:
-            if key is not None:
-                self._queue.finish(key, retry=retry, delay=delay)
+            queue.finish(key, retry=retry, delay=delay)
 
-    async def _details(self, instance, item):
+    async def _details(self, instance, item, provider):
         source = self.mass.get_provider(instance)
         if not source or not source.available:
             return source, None
@@ -208,9 +249,9 @@ class RemoteSmartFades(AudioAnalysisProvider):
         except Exception as exc:
             raise LocalAudioError(str(exc)) from exc
         version = await self.mass.streams.audio_analysis.get_audio_analysis_version(
-            item, instance, self.domain
+            item, instance, provider.domain
         )
-        return source, None if version is not None and version >= VERSION else details
+        return source, None if version is not None and version >= provider.analysis_version else details
 
     async def _file_blocks(self, details):
         # Respect the filesystem provider's open-time checks. Never accept a path
@@ -246,6 +287,32 @@ class RemoteSmartFades(AudioAnalysisProvider):
                 sent += len(data)
         await write_frame(writer, b"")
         return sent
+
+
+def validate_sonic(data, seconds):
+    """Only accept complete MA 2.11.1 Sonic rows, never timing or tag overrides."""
+    scalars = (
+        "energy", "danceability", "valence", "arousal", "instrumentalness", "acousticness",
+        "brightness", "harmonic_complexity", "roughness", "rhythmic_regularity",
+    )
+    fields = (*scalars, "duration", "true_peak", "loudness_integrated", "loudness_range")
+
+    def finite(value):
+        return type(value) in (float, int) and -1e10 < value < 1e10
+
+    if not isinstance(data, dict) or not all(finite(data.get(k)) for k in fields):
+        raise ValueError("Invalid Sonic measurements")
+    if abs(data["duration"] - seconds) > 0.1 or any(not 0 <= data[k] <= 1 for k in scalars):
+        raise ValueError("Invalid Sonic duration or score")
+    clean = {k: data[k] for k in fields}
+    for key, size in (("rms_energy", 1800), ("spectral_centroid", 1800), ("clap_embedding", 1024)):
+        values = data.get(key)
+        if not isinstance(values, list) or len(values) != size or not all(map(finite, values)):
+            raise ValueError(f"Invalid Sonic {key}")
+        clean[key] = values
+    if not math.isclose(math.hypot(*clean["clap_embedding"]), 1, abs_tol=0.001):
+        raise ValueError("Invalid Sonic embedding norm")
+    return AudioAnalysisData.from_dict(clean)
 
 
 def validate(data, seconds):

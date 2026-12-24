@@ -21,7 +21,27 @@ with patch.dict(sys.modules, {
     "music_assistant.models.audio_analysis": NS(AudioAnalysisData=NS(from_dict=lambda d: NS(**d))),
     "music_assistant.models.audio_analysis_provider": NS(AudioAnalysisProvider=object),
 }):
-    from smart_fades.remote import RemoteSmartFades
+    from smart_fades.remote import PullQueue, RemoteSmartFades, RemoteSonic, validate_sonic
+
+
+def sonic_result():
+    return dict.fromkeys(
+        "energy danceability valence arousal instrumentalness acousticness brightness "
+        "harmonic_complexity roughness rhythmic_regularity".split(), 0.5
+    ) | dict(duration=1, true_peak=-1, loudness_integrated=-16, loudness_range=3,
+             rms_energy=[0.1] * 1800, spectral_centroid=[300] * 1800,
+             clap_embedding=[1.0] + [0.0] * 1023)
+
+
+class SonicValidation(unittest.TestCase):
+    def test_strict_measurements(self):
+        data = sonic_result()
+        self.assertFalse(hasattr(validate_sonic(data | {"bpm": 120}, 1), "bpm"))
+        for field, value in (("energy", float("nan")), ("duration", 99), ("valence", 2),
+                             ("brightness", False), ("danceability", None), ("rms_energy", []),
+                             ("clap_embedding", [0] * 1024), ("clap_embedding", [1.0])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_sonic(data | {field: value}, 1)
 
 
 def result():
@@ -37,6 +57,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.items = ["one", "two", "three"]
         self.reads = []
         self.saved = []
+        self.versions = []
         self.tasks = []
         self.done = asyncio.Event()
         self.target = 3
@@ -63,6 +84,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
         async def save(**kwargs):
             self.saved.append(kwargs["item_id"])
+            self.versions.append((kwargs["aa_provider_domain"], kwargs["analysis_version"]))
             if len(self.saved) >= self.target:
                 self.done.set()
 
@@ -100,11 +122,66 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
             if isinstance(r, Exception):
                 raise r
 
-    def start_worker(self, finalize=None):
+    def start_worker(self, finalize=None, sonic=None):
         engine = NS(_start_analysis=AsyncMock(return_value=True), process_pcm_chunk=AsyncMock(),
                     _finalize=AsyncMock(side_effect=finalize, return_value=result()), cancel=AsyncMock())
-        self.tasks.append(asyncio.create_task(worker.session(engine, self.client, "127.0.0.1", self.port)))
+        self.tasks.append(asyncio.create_task(worker.session(
+            engine, self.client, "127.0.0.1", self.port, sonic=sonic)))
         return engine
+
+    def enable_sonic(self):
+        p = self.provider
+        source = p.mass.get_provider("local")
+        sonic = RemoteSonic()
+        sonic.domain, sonic.mass, sonic.logger = "sonic_analysis", p.mass, p.logger
+        sonic.available = True
+        sonic._queue = PullQueue(sonic._fetch)
+        p.mass.get_provider.side_effect = lambda name: sonic if name == sonic.domain else source
+        return sonic
+
+    async def test_old_worker_only_pulls_fades(self):
+        sonic = self.enable_sonic()
+        self.start_worker()
+        await asyncio.wait_for(self.done.wait(), 10)
+        self.assertEqual(self.versions, [("smart_fades", 3)] * 3)
+        self.assertFalse(sonic._queue.refresh_at)
+
+    async def test_alternating_domains(self):
+        self.enable_sonic()
+        self.items, self.target = ["one", "two"], 4
+        engine = worker.SonicEngine()
+        engine.provider = NS(_start_analysis=AsyncMock(return_value=True), process_pcm_chunk=AsyncMock(),
+                             _finalize=AsyncMock(return_value=NS(to_dict=sonic_result)), cancel=AsyncMock())
+        self.start_worker(sonic=engine)
+        await asyncio.wait_for(self.done.wait(), 10)
+        self.assertEqual(self.versions, [("smart_fades", 3), ("sonic_analysis", 1)] * 2)
+        self.assertEqual(self.saved, ["one", "one", "two", "two"])
+
+    async def test_invalid_sonic_deferred_without_blocking_fades(self):
+        sonic = self.enable_sonic()
+        self.items, self.target = ["one", "two"], 2
+        engine = worker.SonicEngine()
+        engine.provider = NS(_start_analysis=AsyncMock(return_value=True), process_pcm_chunk=AsyncMock(),
+                             _finalize=AsyncMock(return_value=result()), cancel=AsyncMock())
+        self.start_worker(sonic=engine)
+        await asyncio.wait_for(self.done.wait(), 10)
+        self.assertIn(("local", "one"), sonic._queue.deferred)
+        self.assertEqual(self.versions, [("smart_fades", 3)] * 2)
+
+    async def test_disable_during_sonic_job(self):
+        sonic = self.enable_sonic()
+        self.items, self.target = ["one", "two"], 2
+        async def disable(job):
+            sonic.available = False
+            return NS(to_dict=sonic_result)
+        engine = worker.SonicEngine()
+        engine.provider = NS(_start_analysis=AsyncMock(return_value=True), process_pcm_chunk=AsyncMock(),
+                             _finalize=AsyncMock(side_effect=disable), cancel=AsyncMock())
+        self.start_worker(sonic=engine)
+        await asyncio.wait_for(self.done.wait(), 10)
+        self.assertEqual(self.versions, [("smart_fades", 3)] * 2)
+        self.assertEqual(engine.provider._finalize.await_count, 1)
+        self.assertFalse(sonic._queue.active)
 
     async def test_scale_from_one_to_three(self):
         started = set()

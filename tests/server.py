@@ -9,6 +9,25 @@ from pathlib import Path
 import tempfile
 import traceback
 
+# Install both packages into the throwaway server before MA imports providers.
+def install_test_packages():
+    from io import BytesIO
+    from zipfile import ZipFile
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from install import install, NAMES
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        for name in NAMES:
+            archive.write(root / name, name)
+    with ZipFile(data) as archive, tempfile.TemporaryDirectory() as temp:
+        install(archive, "", Path(temp) / "test.zip", data.getvalue())
+
+
+if os.getenv("SF_ISOLATED_TEST") != "1":
+    raise RuntimeError("Run only inside the disposable test image")
+install_test_packages()
+
 from music_assistant.mass import MusicAssistant
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ProviderType, MediaType
@@ -54,8 +73,14 @@ async def main():
             print("torch:", "torch" in sys.modules)
             assert aa.smart_fades_provider_available, "Smart Fades missing after initialization"
             assert "torch" not in sys.modules, "Inference imported on MA host"
-            for _ in range(360):
-                if await aa.get_audio_analysis_count("smart_fades") == 2:
+            sonic = ProviderConfig(values={}, type=ProviderType.AUDIO_ANALYSIS,
+                                   domain="sonic_analysis", instance_id="sonic_analysis")
+            mass.config.set("providers/sonic_analysis", sonic.to_dict())
+            await mass.load_provider_config(sonic)
+            await asyncio.wait_for(mass.get_provider("sonic_analysis").initialized.wait(), 10)
+            for _ in range(600):
+                if (await aa.get_audio_analysis_count("smart_fades") == 2
+                        and await aa.get_audio_analysis_count("sonic_analysis") == 2):
                     break
                 await asyncio.sleep(0.5)
             print("Coverage", await aa.get_coverage("smart_fades"))
@@ -64,6 +89,27 @@ async def main():
                                                 priority=("smart_fades",))
                 assert a and 31.9 < a.duration < 32.1 and len(a.rms_energy) == 1800
                 print("Verified", i, a.duration, a.bpm, len(a.beats), a.key)
+                item = f"Pulse{i}.flac"
+                assert await aa.get_audio_analysis_version(item, local.instance_id, "sonic_analysis") == 1
+                sonic_row = await aa.get_audio_analysis(item, local.instance_id, priority=("sonic_analysis",))
+                assert sonic_row and len(sonic_row.clap_embedding) == 1024
+                print("Verified Sonic", i, sonic_row.energy, sonic_row.danceability)
+            similarity = ProviderConfig(values={}, type=ProviderType.PLUGIN,
+                                        domain="sonic_similarity", instance_id="sonic_similarity")
+            mass.config.set("providers/sonic_similarity", similarity.to_dict())
+            await mass.load_provider_config(similarity)
+            engine = mass.get_provider("sonic_similarity")
+            await asyncio.wait_for(engine.initialized.wait(), 10)
+            for _ in range(60):
+                status = await engine._handle_status()
+                if status["index_size"] == 2:
+                    break
+                await asyncio.sleep(.5)
+            print("Similarity", status)
+            assert status["index_size"] == 2
+            matches = await engine.get_similar_tracks(await source.get_track("Pulse0.flac"))
+            print("Similar titles", [track.name for track in matches])
+            assert [track.name for track in matches] == ["Pulse 1"]
             assert not await aa._find_candidates_missing_analysis({"smart_fades":3}, 0)
             # Reload with an unreachable worker. Only stored rows can be used now.
             await mass.unload_provider("smart_fades")
