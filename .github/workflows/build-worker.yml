@@ -28,9 +28,6 @@ jobs:
           SF_TOKEN=$(openssl rand -hex 32) MA_HOST=music.example.org MA_DATA_DIR=/tmp/data MA_MUSIC_DIR=/tmp/music SF_LAPTOP_NODE=laptop SF_AI_NODE=ai docker stack config -c docker-stack.yml >/dev/null
           python3 tests/test_install.py
           python3 tests/test_dispatch.py
-      - name: Verify UCC Party Bridge against the server API
-        run: |
-          docker run --rm --network none --entrypoint /app/venv/bin/python -v "$PWD:/test:ro" -w /test ghcr.io/music-assistant/server:2.11.1 -B -m unittest discover -s tests -p test_ucc_party_bridge.py
       - name: Build analysis worker
         run: |
           pin=$(python3 install.py)

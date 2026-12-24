@@ -27,8 +27,7 @@ def archive(rev=REV, corrupt=None):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
         for name in ["install.py", *["smart_fades/" + f for f in FILES],
-                     "sonic_analysis/__init__.py", "sonic_analysis/manifest.json",
-                     "ucc_party_bridge/__init__.py", "ucc_party_bridge/manifest.json"]:
+                     "sonic_analysis/__init__.py", "sonic_analysis/manifest.json"]:
             data = (ROOT / name).read_bytes()
             if name == corrupt:
                 data += b"\nraise Exception('tamper')\n"
@@ -106,9 +105,6 @@ class Installation(unittest.TestCase):
     def verify(self):
         for name in ("__init__.py", "manifest.json"):
             self.assertEqual((self.sonic / name).read_bytes(), (ROOT / "sonic_analysis" / name).read_bytes())
-        for name in ("manifest.json", "__init__.py"):
-            self.assertEqual((self.target.parent / "ucc_party_bridge" / name).read_bytes(),
-                             (ROOT / "ucc_party_bridge" / name).read_bytes())
         self.assertEqual((self.sonic / "vendored_clap.py").read_bytes(), b"stock helper")
         self.assertEqual(sorted(f.name for f in self.target.iterdir()), sorted(FILES))
         for name in FILES:
@@ -132,7 +128,7 @@ class Installation(unittest.TestCase):
         self.verify()
 
     def test_invalid_installer_and_provider(self):
-        for name in ["install.py", "smart_fades/remote.py", "sonic_analysis/__init__.py", "ucc_party_bridge/__init__.py"]:
+        for name in ["install.py", "smart_fades/remote.py", "sonic_analysis/__init__.py"]:
             self.start(archive(corrupt=name))
             self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
             self.assertFalse(list(self.storage.glob("*.zip")))
@@ -149,18 +145,6 @@ class Installation(unittest.TestCase):
             self.assertEqual((folder / "manifest.json").read_bytes(), b"stock")
         self.assertTrue((self.target / "provider.py").exists())
         self.assertTrue((self.sonic / "vendored_clap.py").exists())
-
-    def test_new_provider_failure_restores_stock(self):
-        rename = Path.rename
-        def fail_third(path, dest):
-            if path.parent.name == "new" and path.name == "ucc_party_bridge":
-                raise OSError("Unable to install UCC Party Bridge")
-            return rename(path, dest)
-        with patch.object(Path, "rename", fail_third):
-            self.start(archive())
-        for folder in (self.sonic, self.target):
-            self.assertEqual((folder / "manifest.json").read_bytes(), b"stock")
-        self.assertFalse((self.target.parent / "ucc_party_bridge").exists())
 
     def test_missing_download_starts_original(self):
         self.assertEqual(self.start(), 1)

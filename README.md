@@ -1,36 +1,14 @@
-# Smart Fades Remote, Sonic Analysis Remote und UCC Party Bridge
+# Smart Fades Remote und Sonic Analysis Remote
 
 Ein Swarm-Stack für Music Assistant und zwei skalierbare Worker-Dienste. Das offizielle
 Server-Image bleibt updatefähig. Beim Start liest der Server die Plugin-Version
 aus den öffentlichen Metadaten von `smart-fades-worker:file-v2`. Er lädt das
 passende Archiv von GitHub, prüft es und speichert es unter
 `/data/.smart-fades-<Commit>.zip`. Er ersetzt die Provider `smart_fades` und `sonic_analysis`
-im Container, ergänzt das optionale Plugin `ucc_party_bridge` und ruft den originalen Startbefehl auf.
+im Container und ruft anschließend den originalen Startbefehl auf.
 Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
 2.11.1 mit Python 3.14 ausgelegt. Smart Fades verwendet weiterhin Analyseversion 3,
 Sonic Analysis verwendet Version 1.
-
-## UCC Party Bridge
-
-Nach dem Update im MA-Marktplatz **UCC Party Bridge** hinzufügen. Das Plugin benötigt
-keinen eigenen Port, keine Worker und keine Zugangsdaten zu UCC. Aktiviere Smart
-Fades für Beat und Taktanfang sowie optional Sonic Analysis für die Stimmung.
-Aktualisiere auch das UCC-Modul **Party Music Assistant**. Trage dort die
-MA-WebSocket-Adresse (`url`, z. B. `wss://music.example.org/ws`) und den
-persönlichen MA-Token (`token`) mit Leserechten für Geräte und Warteschlangen ein.
-
-Beim Öffnen der Partyseite verbindet sich UCC mit dem MA-WebSocket. Der Befehl
-`ucc_party_bridge/outputs` liefert die verfügbaren, freigegebenen Geräte.
-Wähle im Browser unter **Musikquelle → Music Assistant** das Wiedergabegerät
-und stelle den Lichtversatz dort live ein. UCC fragt für das ausgewählte Gerät
-alle fünf Sekunden `ucc_party_bridge/preview` mit dessen `player_id` ab.
-Bei `queue_updated` und `queue_time_updated` fragt es sofort erneut ab.
-Die Bridge folgt bei Gruppen der aktiven Wiedergabe. Sie liefert
-eine Zehn-Sekunden-Vorschau des aktiven Titels, keine Audiodaten. Die Zeitwerte
-in Millisekunden beziehen sich auf die Mediendatei. Bei einem Wechsel während
-der Abfrage fordert der Status `changed` den Client zum erneuten Abruf auf.
-Für pausierte, inaktive oder noch nicht analysierte Quellen wird keine
-Beatfolge erfunden.
 
 ## In Portainer einrichten
 

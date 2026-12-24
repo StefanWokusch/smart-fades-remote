@@ -10,11 +10,10 @@ import tempfile
 PROVIDERS = {
     "smart_fades": ("__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py"),
     "sonic_analysis": ("__init__.py", "manifest.json"),
-    "ucc_party_bridge": ("__init__.py", "manifest.json"),
 }
 NAMES = tuple(f"{domain}/{name}" for domain, names in PROVIDERS.items() for name in names)
-# Digest of all provider packages, independent of GitHub ZIP compression.
-EXPECTED = "07ff16e4f6bdd37aab7af5b8696d2403e4f4d60b1dd48de55688717942f9b082"
+# Digest of both provider packages, independent of GitHub ZIP compression.
+EXPECTED = "c6a766cf1c5780f212b99c7cc163f45bb77a8809cb192c7508b4fa11fab26882"
 
 
 def checksum(files):
@@ -25,8 +24,6 @@ def install(archive, root, cache, raw):
     base = Path(sysconfig.get_path("purelib")) / "music_assistant/providers"
     for domain in PROVIDERS:
         target = base / domain
-        if domain == "ucc_party_bridge" and not target.exists():
-            continue
         if ismount(target) or not (target / "manifest.json").is_file():
             raise RuntimeError(f"Missing or mounted {domain} provider")
     files = {}
@@ -51,7 +48,6 @@ def install(archive, root, cache, raw):
         new, old = Path(temp) / "new", Path(temp) / "old"
         old.mkdir()
         (new / "smart_fades").mkdir(parents=True)
-        (new / "ucc_party_bridge").mkdir()
         # Sonic Similarity optionally imports the stock vendored CLAP text encoder.
         shutil.copytree(base / "sonic_analysis", new / "sonic_analysis",
                         ignore=shutil.ignore_patterns("__pycache__"))
@@ -60,18 +56,16 @@ def install(archive, root, cache, raw):
         moved = []
         try:
             for domain in PROVIDERS:
-                if (base / domain).exists():
-                    shutil.move(str(base / domain), str(old / domain))
+                shutil.move(str(base / domain), str(old / domain))
                 moved.append(domain)
                 (new / domain).rename(base / domain)
         except Exception:
             for domain in reversed(moved):
                 if (base / domain).exists():
                     (base / domain).rename(new / domain)
-                if (old / domain).exists():
-                    (old / domain).rename(base / domain)
+                (old / domain).rename(base / domain)
             raise
-    print("Smart Fades Remote + Sonic Analysis Remote + UCC Party Bridge installed from",
+    print("Smart Fades Remote + Sonic Analysis Remote installed from",
           "cache" if cached else "GitHub", root, flush=True)
 
 
