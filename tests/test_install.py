@@ -35,7 +35,7 @@ def archive(rev=REV, corrupt=None):
     return raw.getvalue()
 
 
-def registry(pin, indexed=True):
+def registry(pin, indexed=True, loader=LOADER):
     """Minimal registry with content-addressed image metadata."""
     responses = {}
 
@@ -45,7 +45,7 @@ def registry(pin, indexed=True):
         responses[path + "/" + digest] = body
         return digest
 
-    config = add("blobs", {"config": {"Labels": {LABEL: pin}}})
+    config = add("blobs", {"config": {"Labels": {LABEL: pin, LABEL.replace(".plugin", ".loader"): hashlib.sha256(loader).hexdigest()}}})
     manifest = {"config": {"digest": config}}
     if indexed:
         manifest = {"manifests": [
@@ -77,10 +77,14 @@ class Installation(unittest.TestCase):
     def start(self, response=None, pin=PIN, metadata=None, loader=LOADER):
         script = SCRIPT.replace('Path("/data")', "Path(" + repr(str(self.storage)) + ")")
         requests = []
+        self.loaders = []
+        if metadata is None and pin != "latest":
+            metadata = registry(PIN)
 
         def download(request, timeout):
             url = request if isinstance(request, str) else request.full_url
             if url.endswith("/bootstrap.py"):
+                self.loaders.append(url)
                 return io.BytesIO(loader)
             if url.startswith("https://ghcr.io/token?"):
                 if metadata is None:
@@ -153,7 +157,8 @@ class Installation(unittest.TestCase):
     def test_stack(self):
         self.assertIn('SF_PLUGIN_VERSION: "${SF_PLUGIN_VERSION:-latest}"', STACK)
         self.assertEqual(STACK.count("smart-fades-worker:file-v2"), 2)
-        self.assertIn(hashlib.sha256(LOADER).hexdigest(), SCRIPT)
+        self.assertNotIn(hashlib.sha256(LOADER).hexdigest(), SCRIPT)
+        self.assertNotRegex(SCRIPT, r"/[0-9a-f]{40}/bootstrap")
         self.assertNotIn(PIN, STACK)
 
     def test_latest_upgrade_and_offline(self):
@@ -181,7 +186,7 @@ class Installation(unittest.TestCase):
             self.original()
             self.start(download, "latest", meta)
             self.verify()
-            self.assertEqual((self.storage / ".smart-fades-file-v2.last").read_text(), PIN)
+            self.assertEqual((self.storage / ".smart-fades-file-v2.release").read_text().split()[0], PIN)
 
     def test_corrupt_metadata_and_loader(self):
         meta = registry(PIN)
@@ -191,6 +196,31 @@ class Installation(unittest.TestCase):
         for path in self.storage.glob(".smart-fades-loader-*"):
             path.write_bytes(b"invalid")
         self.assertEqual(self.start(archive(), "latest", registry(PIN), loader=b"invalid"), 0)
+        self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
+
+    def test_loader_changes_with_release_and_recovers_offline(self):
+        self.start(archive(), "latest", registry(PIN))
+        self.assertEqual(len(self.loaders), 1)
+        self.assertTrue(self.loaders[0].endswith("/" + REV + "/bootstrap.py"))
+        other = "a" * 40
+        newer = PIN.replace(REV + ":", other + ":")
+        updated = LOADER + b"\n# new loader\n"
+        meta = registry(newer, loader=updated)
+        self.original()
+        self.start(archive(other), "latest", meta, loader=b"invalid")
+        self.verify()
+        self.assertEqual(self.requests, [])
+        self.start(archive(other), "latest", meta, loader=updated)
+        self.assertTrue(self.loaders[0].endswith("/" + other + "/bootstrap.py"))
+        self.assertEqual((self.storage / ".smart-fades-file-v2.release").read_text().split(),
+                         [newer, hashlib.sha256(updated).hexdigest()])
+        self.original()
+        self.start(None, "latest")
+        self.assertEqual(self.loaders, [])
+        self.verify()
+        self.original()
+        (self.storage / (".smart-fades-loader-" + hashlib.sha256(updated).hexdigest())).write_bytes(b"bad")
+        self.start(None, "latest")
         self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
 
     def test_corrupt_archive_recovers(self):

@@ -32,6 +32,7 @@ jobs:
         run: |
           pin=$(python3 install.py)
           docker build --label "io.github.stefanwokusch.smart-fades.plugin=$pin" \
+            --label "io.github.stefanwokusch.smart-fades.loader=$(sha256sum bootstrap.py | cut -d' ' -f1)" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$GITHUB_SHA" .
       - name: Verify TLS transport
         run: |

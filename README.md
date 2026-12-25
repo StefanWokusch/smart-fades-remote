@@ -1,7 +1,7 @@
 # Smart Fades Remote und Sonic Analysis Remote
 
 Ein Swarm-Stack für Music Assistant und zwei skalierbare Worker-Dienste. Das offizielle
-Server-Image bleibt updatefähig. Beim Start liest der Server die Plugin-Version
+Server-Image bleibt updatefähig. Beim Start liest der Server die Loader- und Plugin-Version
 aus den öffentlichen Metadaten von `smart-fades-worker:file-v2`. Er lädt das
 passende Archiv von GitHub, prüft es und speichert es unter
 `/data/.smart-fades-<Commit>.zip`. Er ersetzt die Provider `smart_fades` und `sonic_analysis`
@@ -135,16 +135,18 @@ noch veröffentlichte Ports oder Traefik.
 
 Music Assistant erwartet die [Domain smart_fades](https://github.com/music-assistant/server/blob/2.11.1/music_assistant/controllers/streams/audio_analysis.py#L479-L481)
 und [lehnt doppelte Domains ab](https://github.com/music-assistant/server/blob/2.11.1/music_assistant/mass.py#L1927-L1937).
-Der Stack prüft den kleinen Updater anhand einer festen SHA-256-Prüfsumme.
-Diese ändert sich nur bei Änderungen am Updater selbst. Im Modus `latest`
-vertraut der Server dem Herausgeber des öffentlichen Worker-Images.
+Der Stack liest den Commit und die Prüfsummen aus derselben veröffentlichten
+Version von `file-v2`. Das Image-Label `io.github.stefanwokusch.smart-fades.loader`
+enthält den SHA-256-Wert von `bootstrap.py`. Der Server lädt den Loader aus dem
+angegebenen Commit und prüft ihn vor der Ausführung. Der Stack bleibt beim
+Loader-Update unverändert. Der Server vertraut dem Herausgeber des Worker-Images.
 Das Image-Label `io.github.stefanwokusch.smart-fades.plugin` liefert
 Git-Commit und SHA-256 des Installationsskripts. Der Updater prüft das Skript,
 der Installer zusätzlich die sieben Providerdateien. Der Server lädt keine
 Image-Layer des Workers herunter.
 
 Wenn der Abruf oder die Prüfung scheitert, verwendet der Updater das zuletzt
-erfolgreich installierte Archiv des Kanals aus `/data`. Bei der ersten Installation
+erfolgreich geladene Paar aus Loader und Plugin-Archiv unter `/data`. Bei der ersten Installation
 ohne verwendbare Kopie bleibt der mitgelieferte Provider im frischen Container.
 Schütze das beschreibbare Datenverzeichnis vor unbefugten Änderungen.
 Für einen gezielten Rollback setze `SF_PLUGIN_VERSION` auf `<Commit>:<SHA-256>`

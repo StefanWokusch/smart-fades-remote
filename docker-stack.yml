@@ -7,21 +7,74 @@ services:
     entrypoint: ["/usr/bin/tini", "-s", "--", "/app/venv/bin/python", "-I", "-c"]
     command:
       - |
-        import hashlib, os, sys, urllib.request
+        import hashlib, json, os, re, sys, tempfile, urllib.request
         from pathlib import Path
-        try:
-            data = Path("/data")
-            sha = "29723fad8b61774ca8bac80ecb129e5118238a9b07c5133fe561e9336aa56fc8"
-            cache = data / (".smart-fades-loader-" + sha)
+
+        def sf_release():
+            image = "stefanwokusch/smart-fades-worker"
+            token_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{image}:pull"
+            with urllib.request.urlopen(token_url, timeout=5) as response:
+                token = json.loads(response.read(65536))["token"]
+
+            def metadata(path, ref, tag=False):
+                if not tag and not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+                    raise ValueError("Invalid image digest")
+                req = urllib.request.Request(f"https://ghcr.io/v2/{image}/{path}/{ref}")
+                req.add_header("Accept", "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
+                req.add_unredirected_header("Authorization", "Bearer " + token)
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    body = response.read(1048576)
+                if not tag and ref != "sha256:" + hashlib.sha256(body).hexdigest():
+                    raise ValueError("Invalid image metadata checksum")
+                return json.loads(body)
+
+            manifest = metadata("manifests", "file-v2", tag=True)
+            if "manifests" in manifest:
+                linux = next(m for m in manifest["manifests"] if m.get("platform", {}).get("os") == "linux" and m["platform"].get("architecture") == "amd64")
+                manifest = metadata("manifests", linux["digest"])
+            labels = metadata("blobs", manifest["config"]["digest"])["config"]["Labels"]
+            prefix = "io.github.stefanwokusch.smart-fades."
+            pin = labels[prefix + "plugin"]
+            if not re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{64}", pin):
+                raise ValueError("Invalid plugin version")
+            return pin, labels[prefix + "loader"]
+
+        def sf_start(data, pin, digest, offline=False):
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("Invalid loader digest")
+            cache = data / (".smart-fades-loader-" + digest)
             code = cache.read_bytes() if cache.is_file() else b""
-            if hashlib.sha256(code).hexdigest() != sha:
-                url = "https://raw.githubusercontent.com/StefanWokusch/smart-fades-remote/7dce6a5b5d0b171647564ec999285c3b65d6b22f/bootstrap.py"
-                code = urllib.request.urlopen(url, timeout=15).read(65536)
-                if hashlib.sha256(code).hexdigest() != sha: raise ValueError("Invalid loader")
+            if hashlib.sha256(code).hexdigest() != digest:
+                if offline:
+                    raise ValueError("No verified loader in cache")
+                rev = pin.split(":")[0]
+                url = f"https://raw.githubusercontent.com/StefanWokusch/smart-fades-remote/{rev}/bootstrap.py"
+                with urllib.request.urlopen(url, timeout=15) as response:
+                    code = response.read(65536)
+                if hashlib.sha256(code).hexdigest() != digest:
+                    raise ValueError("Invalid loader checksum")
                 cache.write_bytes(code)
             scope = {}
             exec(code, scope)
-            scope["start"](data)
+            scope["start"](data, pin, offline=offline)
+
+        try:
+            data = Path("/data")
+            last = data / ".smart-fades-file-v2.release"
+            try:
+                pin, digest = sf_release()
+                sf_start(data, pin, digest)
+            except Exception as error:
+                if not last.exists():
+                    raise
+                print("Smart Fades Remote using cached release:", error, flush=True)
+                pin, digest = last.read_text(encoding="ascii").split()
+                sf_start(data, pin, digest, offline=True)
+            else:
+                with tempfile.TemporaryDirectory(dir=data) as tmp:
+                    record = Path(tmp) / "release"
+                    record.write_text(pin + " " + digest, encoding="ascii")
+                    record.replace(last)
         except Exception as error:
             print("Smart Fades Remote unavailable:", error, flush=True)
         os.execv(sys.argv[1], sys.argv[1:])
