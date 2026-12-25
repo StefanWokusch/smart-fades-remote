@@ -31,6 +31,7 @@ def tls_context(*, server=False):
 # length. A job carries original file data, with a DATA prefix so even a one-byte
 # tail is distinct from ABORT. An empty frame completes the file.
 VERSION = 3  # existing MA analysis format, independent of the wire protocol
+HIT_VERSION = 4  # opt-in row format with pre-DBN detections in extra_data
 SONIC_VERSION = 1  # independently negotiated on every pull
 PROTOCOL = f"smart-fades-file-v2:{VERSION}"
 PORT = 8943

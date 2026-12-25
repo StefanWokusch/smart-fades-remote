@@ -164,3 +164,17 @@ GitHub Actions prüft die Swarm-Datei, die Auftragsverteilung beim Skalieren und
 Ablauf mit zwei synthetischen FLAC-Dateien einschließlich der Sonic-Ähnlichkeitssuche und einer Überblendung
 bei unerreichbaren Workern. Der Workflow veröffentlicht nur das Worker-Image
 in GHCR. Das Deployment erfolgt separat in Portainer.
+
+## Optionale Schlagzeitpunkte
+
+`SF_BEAT_HITS=1` am MA-Dienst aktiviert Smart-Fades-Analyseversion 4. Aktualisiere
+auch die Worker. Ältere Worker erhalten bei aktivierter Option keine Smart-Fades-Jobs.
+Version 3 enthält nur das Taktraster. Die Worker analysieren diese Titel einmal neu.
+Sonic Analysis bleibt bei Version 1.
+
+Die Worker nutzen die lokalen Maxima der Beat-This-Ausgabe vor der DBN-Nachbearbeitung.
+Ein Treffer benötigt einen positiven Logit und einen gleichzeitigen Anstieg im
+Log-Mel-Spektrum. Das ist eine Schätzung, keine Erkennung einzelner Instrumente.
+`extra_data.beat_hits_v1.frames` und `downbeats` enthalten sortierte Frame-Indizes
+mit 50 Hz. Taktanfänge sind eine Teilmenge der Treffer. Leere Listen sind gültig.
+Die regulären Zeitstempel in `beats` und `downbeats` bleiben für Überblendungen erhalten.

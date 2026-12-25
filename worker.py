@@ -10,10 +10,70 @@ from types import SimpleNamespace
 
 from smart_fades.transport import (
     ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_SECONDS, PORT, PROTOCOL, RATE, VERSION,
-    SONIC_VERSION, close, read_frame, receive, send, tls_context,
+    HIT_VERSION, SONIC_VERSION, close, read_frame, receive, send, tls_context,
 )
 
 LOGGER = logging.getLogger("smart_fades.worker")
+
+
+def beat_hits(beat_logits, downbeat_logits, features):
+    """Keep local model peaks at 50 Hz. Never insert events at predicted intervals."""
+    import numpy as np
+
+    # Logit > 0 means probability > 0.5. Keep one maximum within +/- 60 ms.
+    # Require a simultaneous rise in the same log-mel input: a model can
+    # continue predicting beats during a silent break or a sustained tone.
+    beats = np.asarray(beat_logits).reshape(-1)
+    downs = np.asarray(downbeat_logits).reshape(-1)
+    if len(beats) != len(downs) or len(beats) != len(features):
+        raise ValueError("Mismatched beat frame counts")
+    rise = np.empty(len(features), dtype=np.float32)
+    for start in range(0, len(features), 2048):
+        end = min(len(features), start + 2048)
+        prev = features[start - 1:start] if start else np.zeros_like(features[:1])
+        delta = np.diff(features[start:end], axis=0, prepend=prev)
+        rise[start:end] = np.maximum(delta, 0, out=delta).mean(axis=1)
+    hits, accents = [], []
+    for frame in np.flatnonzero(beats > 0):
+        i = int(frame)
+        start, stop = max(0, i - 3), i + 4
+        if start + int(beats[start:stop].argmax()) != i:
+            continue
+        if hits and i - hits[-1] <= 3:
+            continue
+        if not rise[start:stop].max() > 0.01:
+            continue
+        hits.append(i)
+        if downs[start:stop].max() > 0:
+            accents.append(i)
+    return {"frames": hits, "downbeats": accents}
+
+
+def with_hits(base):
+    """One sequential file per worker. Reuse the stock model's stitched logits."""
+    class HitProvider(base):
+        hit_version = HIT_VERSION
+
+        def _beat_activations(self, beat_logits, downbeat_logits):
+            self._raw_peaks = (beat_logits.detach().cpu().numpy(),
+                               downbeat_logits.detach().cpu().numpy())
+            return super()._beat_activations(beat_logits, downbeat_logits)
+
+        async def _infer_beat_timings(self, feats):
+            self._raw_peaks = self._hits = None
+            try:
+                grid = await super()._infer_beat_timings(feats)
+                self._hits = await asyncio.to_thread(beat_hits, *self._raw_peaks, feats)
+                return grid
+            finally:
+                self._raw_peaks = None
+
+        def _build_analysis(self, *args, **kwargs):
+            result = super()._build_analysis(*args, **kwargs)
+            result.extra_data = {**(result.extra_data or {}), "beat_hits_v1": self._hits}
+            return result
+
+    return HitProvider
 
 
 async def analyzer(domain="smart_fades"):
@@ -27,7 +87,7 @@ async def analyzer(domain="smart_fades"):
         )
         import torch
         from music_assistant.providers.smart_fades.provider import SmartFadesProvider
-        provider_type, version = SmartFadesProvider, VERSION
+        provider_type, version = with_hits(SmartFadesProvider), VERSION
         torch.set_num_threads(2)
         torch.set_num_interop_threads(1)
     elif domain == "sonic_analysis":
@@ -229,7 +289,8 @@ async def session(engine, context, host, port=PORT, *, sonic=None):
         LOGGER.info("Registered with %s:%d, waiting for tracks", host, port)
         while True:
             capable = sonic is not None and time.monotonic() >= sonic.retry_at
-            await send(writer, "ready", sonic_version=SONIC_VERSION if capable else None)
+            await send(writer, "ready", hit_version=getattr(engine, "hit_version", None),
+                       sonic_version=SONIC_VERSION if capable else None)
             msg = await receive(reader, timeout=120)
             if msg["type"] == "wait":
                 await asyncio.sleep(min(30, max(0.1, msg["seconds"])))

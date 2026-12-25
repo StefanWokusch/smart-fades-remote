@@ -21,7 +21,7 @@ with patch.dict(sys.modules, {
     "music_assistant.models.audio_analysis": NS(AudioAnalysisData=NS(from_dict=lambda d: NS(**d))),
     "music_assistant.models.audio_analysis_provider": NS(AudioAnalysisProvider=object),
 }):
-    from smart_fades.remote import PullQueue, RemoteSmartFades, RemoteSonic, validate_sonic
+    from smart_fades.remote import PullQueue, RemoteSmartFades, RemoteSonic, validate, validate_sonic
 
 
 def sonic_result():
@@ -50,6 +50,31 @@ def result():
                          "band_rms_high".split())
     data.update(duration=1, beats=[0], downbeats=[0])
     return NS(to_dict=lambda: data)
+
+
+class HitTests(unittest.TestCase):
+    def test_only_model_peaks_with_acoustic_evidence(self):
+        import numpy as np
+        logits = np.full(360, -8.0)
+        down = logits.copy()
+        inputs = np.zeros((360, 12))
+        # Uneven hits, a double peak, a predicted beat in silence and an
+        # acoustic edge with no network peak. Neither alone can fire a light.
+        logits[[5, 6, 33, 99, 233]] = [9, 6, 3, 5, 4]
+        down[[6, 99, 123]] = 5
+        inputs[[6, 32, 123, 233]] = 2
+        self.assertEqual(worker.beat_hits(logits, down, inputs),
+                         {"frames": [5, 33, 233], "downbeats": [5]})
+        self.assertEqual(worker.beat_hits(logits, down, inputs * 0),
+                         {"frames": [], "downbeats": []})
+
+    def test_reject_incomplete_or_forged_hit_rows(self):
+        data = result().to_dict()
+        for bad in (None, {}, {"frames": [1, 2]}, {"frames": [52], "downbeats": []},
+                    {"frames": [10], "downbeats": [11]}):
+            data["extra_data"] = {"beat_hits_v1": bad}
+            with self.assertRaises(ValueError):
+                validate(data, 1, require_hits=True)
 
 
 class Sessions(unittest.IsolatedAsyncioTestCase):
@@ -84,6 +109,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
         async def save(**kwargs):
             self.saved.append(kwargs["item_id"])
+            self.last = kwargs["analysis"]
             self.versions.append((kwargs["aa_provider_domain"], kwargs["analysis_version"]))
             if len(self.saved) >= self.target:
                 self.done.set()
@@ -138,6 +164,22 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         sonic._queue = PullQueue(sonic._fetch)
         p.mass.get_provider.side_effect = lambda name: sonic if name == sonic.domain else source
         return sonic
+
+    async def test_only_capable_workers_store_hit_rows(self):
+        self.provider.analysis_version = 4
+        old = self.start_worker()
+        await asyncio.sleep(.2)
+        old._start_analysis.assert_not_awaited()
+        self.assertFalse(self.reads)
+        hits = {"frames": [5, 26], "downbeats": [5]}
+        worker_engine = self.start_worker()
+        worker_engine.hit_version = 4
+        worker_engine._finalize.return_value = NS(to_dict=lambda: dict(
+            result().to_dict(), extra_data={"beat_hits_v1": hits, "other": "ignored"}))
+        await asyncio.wait_for(self.done.wait(), 10)
+        self.assertEqual(self.versions, [("smart_fades", 4)] * 3)
+        self.assertEqual(self.last.extra_data, {"beat_hits_v1": hits})
+        self.assertEqual(self.last.beats, [0])
 
     async def test_old_worker_only_pulls_fades(self):
         sonic = self.enable_sonic()

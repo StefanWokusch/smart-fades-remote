@@ -18,7 +18,7 @@ from . import SUPPORTED_FEATURES
 from .dispatch import PullQueue
 from .transport import (
     ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_RESULT, MAX_SECONDS, PORT, PROTOCOL, VERSION,
-    SONIC_VERSION, close, receive, send, tls_context, write_frame,
+    HIT_VERSION, SONIC_VERSION, close, receive, send, tls_context, write_frame,
 )
 
 SOURCE_RETRY_SECONDS = 3600
@@ -34,6 +34,8 @@ async def setup(mass, manifest, config, *, auto_setup=False):
     except (ValueError, RuntimeError) as exc:
         raise SetupFailedError(f"Smart Fades Remote configuration: {exc}") from exc
     provider = RemoteSmartFades(mass, manifest, config, SUPPORTED_FEATURES)
+    if os.getenv("SF_BEAT_HITS") == "1":
+        provider.analysis_version = HIT_VERSION
     provider.context = context
     return provider
 
@@ -141,7 +143,9 @@ class RemoteSmartFades(RemoteAnalysis):
                 pull = await receive(reader)
                 if pull["type"] != "ready":
                     raise ValueError("Expected a worker pull")
-                providers = [self]
+                providers = []
+                if self.analysis_version == VERSION or pull.get("hit_version") == HIT_VERSION:
+                    providers.append(self)
                 if pull.get("sonic_version") == SONIC_VERSION:
                     sonic = self.mass.get_provider("sonic_analysis")
                     if isinstance(sonic, RemoteSonic) and sonic.available:
@@ -212,7 +216,8 @@ class RemoteSmartFades(RemoteAnalysis):
                     or abs(decoded / CHUNK - details.duration) > 2):
                 raise ValueError("Invalid decoded duration")
             if provider is self:
-                analysis = validate(msg["analysis"], decoded / CHUNK)
+                analysis = validate(msg["analysis"], decoded / CHUNK,
+                                    require_hits=self.analysis_version == HIT_VERSION)
             else:
                 if self.mass.get_provider(provider.domain) is not provider or not provider.available:
                     retry = False
@@ -315,7 +320,7 @@ def validate_sonic(data, seconds):
     return AudioAnalysisData.from_dict(clean)
 
 
-def validate(data, seconds):
+def validate(data, seconds, *, require_hits=False):
     """Accept only Smart Fades fields, never foreign metadata or arbitrary objects."""
     fields = ("duration", "bpm", "beats", "downbeats", "beats_per_bar", "key", "mode",
               "rms_energy", "spectral_centroid", "vocal_activity", "band_rms_low",
@@ -330,4 +335,20 @@ def validate(data, seconds):
     for seq in (result.beats, result.downbeats):
         if seq is None or any(not 0 <= t <= seconds + 0.1 for t in seq) or sorted(seq) != seq:
             raise ValueError("Bad beat sequence")
+    if require_hits:
+        extra = data.get("extra_data")
+        hits = extra.get("beat_hits_v1") if isinstance(extra, dict) else None
+        if not isinstance(hits, dict):
+            raise ValueError("Missing hit analysis")
+        for key in ("frames", "downbeats"):
+            seq = hits.get(key)
+            if (not isinstance(seq, list) or len(seq) > seconds * 13 + 2
+                    or any(type(i) is not int or not 0 <= i <= seconds * 50 + 1 for i in seq)
+                    or any(b - a < 4 for a, b in zip(seq, seq[1:]))):
+                raise ValueError("Invalid hit frames")
+        if not set(hits["downbeats"]).issubset(hits["frames"]):
+            raise ValueError("Downbeat without a hit")
+        result.extra_data = {"beat_hits_v1": {
+            "frames": hits["frames"], "downbeats": hits["downbeats"],
+        }}
     return result

@@ -27,6 +27,7 @@ def install_test_packages():
 if os.getenv("SF_ISOLATED_TEST") != "1":
     raise RuntimeError("Run only inside the disposable test image")
 install_test_packages()
+os.environ["SF_BEAT_HITS"] = "1"
 
 from music_assistant.mass import MusicAssistant
 from music_assistant_models.config_entries import ProviderConfig
@@ -88,6 +89,9 @@ async def main():
                 a = await aa.get_audio_analysis(f"Pulse{i}.flac", local.instance_id,
                                                 priority=("smart_fades",))
                 assert a and 31.9 < a.duration < 32.1 and len(a.rms_energy) == 1800
+                assert await aa.get_audio_analysis_version(f"Pulse{i}.flac", local.instance_id, "smart_fades") == 4
+                hits = a.extra_data["beat_hits_v1"]
+                assert isinstance(hits["frames"], list) and set(hits["downbeats"]) <= set(hits["frames"])
                 print("Verified", i, a.duration, a.bpm, len(a.beats), a.key)
                 item = f"Pulse{i}.flac"
                 assert await aa.get_audio_analysis_version(item, local.instance_id, "sonic_analysis") == 1

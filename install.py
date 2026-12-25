@@ -13,7 +13,7 @@ PROVIDERS = {
 }
 NAMES = tuple(f"{domain}/{name}" for domain, names in PROVIDERS.items() for name in names)
 # Digest of both provider packages, independent of GitHub ZIP compression.
-EXPECTED = "c6a766cf1c5780f212b99c7cc163f45bb77a8809cb192c7508b4fa11fab26882"
+EXPECTED = "414765c28a958ac3d78735d947e43b5c9cd4c345f9597b94d4c0436ea102147c"
 
 
 def checksum(files):
