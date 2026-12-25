@@ -1,4 +1,4 @@
-"""Install this release from the in-memory GitHub archive. Runs before Music Assistant."""
+"""Install this release from the verified provider archive. Runs before Music Assistant."""
 from hashlib import sha256
 from os.path import ismount
 from pathlib import Path
@@ -13,7 +13,7 @@ PROVIDERS = {
     "sonic_analysis": ("__init__.py", "manifest.json"),
 }
 NAMES = tuple(f"{domain}/{name}" for domain, names in PROVIDERS.items() for name in names)
-# Digest of all provider packages, independent of GitHub ZIP compression.
+# Digest of all provider packages, independent of ZIP compression.
 EXPECTED = "449027ecd77680102f77be41dbc28f4e5fc758cfe1da2d080df41b171e97a748"
 
 
@@ -76,7 +76,7 @@ def install(archive, root, cache, raw):
                     (old / domain).rename(base / domain)
             raise
     print("Smart Fades Remote + Beat Detection Remote + Sonic Analysis Remote installed from",
-          "cache" if cached else "GitHub", root, flush=True)
+          "cache" if cached else "download", sha256(raw).hexdigest()[:12], flush=True)
 
 
 if __name__ == "bootstrap":

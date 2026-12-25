@@ -23,7 +23,7 @@ ARGS = ["/usr/local/bin/entrypoint.sh", "--data-dir", "/data", "--cache-dir", "/
 FILES = ["__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py"]
 
 
-def archive(rev=REV, corrupt=None):
+def archive(rev=REV, corrupt=None, repo="smart-fades-remote"):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
         for name in ["install.py", *["smart_fades/" + f for f in FILES],
@@ -32,7 +32,7 @@ def archive(rev=REV, corrupt=None):
             data = (ROOT / name).read_bytes()
             if name == corrupt:
                 data += b"\nraise Exception('tamper')\n"
-            z.writestr(f"smart-fades-remote-{rev}/{name}", data)
+            z.writestr(f"{repo}-{rev}/{name}", data)
     return raw.getvalue()
 
 
@@ -106,6 +106,10 @@ class Installation(unittest.TestCase):
             start.assert_called_once_with(ARGS[0], ARGS)
             self.requests = requests
             return len(requests)
+
+    def test_renamed_archive(self):
+        self.start(archive(repo="music-assistant-remote-analysis"))
+        self.verify()
 
     def verify(self):
         for name in ("__init__.py", "manifest.json"):

@@ -3,12 +3,13 @@ import hashlib
 import io
 import os
 import re
+from urllib.error import HTTPError
 from urllib.request import urlopen
 import zipfile
 
 
 RELEASE = re.compile(r"([0-9a-f]{40}):([0-9a-f]{64})")
-ARCHIVES = "https://codeload.github.com/StefanWokusch/smart-fades-remote/zip/"
+REPOS = ("music-assistant-remote-analysis", "smart-fades-remote")
 
 
 def fetch(request, timeout=5, limit=1024 * 1024):
@@ -28,7 +29,8 @@ def install(data, pin, offline=False):
 
     def run(body):
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
-            root = f"smart-fades-remote-{rev}/"
+            roots = [f"{repo}-{rev}/" for repo in REPOS]
+            root, = [r for r in roots if r + "install.py" in archive.namelist()]
             code = archive.read(root + "install.py")
             if hashlib.sha256(code).hexdigest() != sha:
                 raise ValueError("Invalid installer checksum")
@@ -41,7 +43,16 @@ def install(data, pin, offline=False):
         except (ValueError, KeyError, zipfile.BadZipFile):
             if offline:
                 raise
-    run(fetch(ARCHIVES + rev, timeout=20, limit=4194304))
+    for repo in REPOS:
+        url = f"https://codeload.github.com/StefanWokusch/{repo}/zip/{rev}"
+        try:
+            body = fetch(url, timeout=20, limit=4194304)
+        except HTTPError as error:
+            if error.code != 404 or repo == REPOS[-1]:
+                raise
+            continue
+        run(body)
+        return
 
 
 def start(data, pin, offline=False):

@@ -7,6 +7,7 @@ services:
     entrypoint: ["/usr/bin/tini", "-s", "--", "/app/venv/bin/python", "-I", "-c"]
     command:
       - |
+        import urllib.error
         import hashlib, json, os, re, sys, tempfile, urllib.request
         from pathlib import Path
 
@@ -48,9 +49,15 @@ services:
                 if offline:
                     raise ValueError("No verified loader in cache")
                 rev = pin.split(":")[0]
-                url = f"https://raw.githubusercontent.com/StefanWokusch/smart-fades-remote/{rev}/bootstrap.py"
-                with urllib.request.urlopen(url, timeout=15) as response:
-                    code = response.read(65536)
+                for repo in ("music-assistant-remote-analysis", "smart-fades-remote"):
+                    url = f"https://raw.githubusercontent.com/StefanWokusch/{repo}/{rev}/bootstrap.py"
+                    try:
+                        with urllib.request.urlopen(url, timeout=15) as response:
+                            code = response.read(65536)
+                        break
+                    except urllib.error.HTTPError as error:
+                        if error.code != 404 or repo == "smart-fades-remote":
+                            raise
                 if hashlib.sha256(code).hexdigest() != digest:
                     raise ValueError("Invalid loader checksum")
                 cache.write_bytes(code)

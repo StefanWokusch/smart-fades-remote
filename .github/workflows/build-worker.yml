@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.repository == 'StefanWokusch/smart-fades-remote' && github.ref == 'refs/heads/main'
+    if: github.server_url == 'https://github.com' && (github.repository == 'StefanWokusch/music-assistant-remote-analysis' || github.repository == 'StefanWokusch/smart-fades-remote') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

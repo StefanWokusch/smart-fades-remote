@@ -1,4 +1,6 @@
-# Smart Fades Remote, Beat Detection Remote und Sonic Analysis Remote
+# Music Assistant Remote Analysis
+
+Smart Fades Remote, Beat Detection Remote und Sonic Analysis Remote lassen sich einzeln aktivieren.
 
 Ein Swarm-Stack für Music Assistant und zwei skalierbare Worker-Dienste. Das offizielle
 Server-Image bleibt updatefähig. Beim Start liest der Server die Loader- und Plugin-Version
@@ -12,7 +14,7 @@ Sonic Analysis verwendet Version 1.
 
 ## In Portainer einrichten
 
-1. Warte auf den erfolgreichen [Worker-Build](https://github.com/StefanWokusch/smart-fades-remote/actions/workflows/build-worker.yml).
+1. Warte auf den erfolgreichen [Worker-Build](.github/workflows/build-worker.yml).
    Gib bei einem privaten Paket den Swarm-Knoten über Portainer Lesezugriff auf GHCR.
 2. Entferne beim Wechsel von der alten Vorlage nur den bisherigen Bind-Mount
    für `/opt/smart-fades-remote/smart_fades`. Für die erste Installation muss
@@ -186,10 +188,3 @@ Die regulären Zeitstempel in `beats` und `downbeats` bleiben für Überblendung
 Pro Treffer enthalten `strength`, `bass` und `high` die Stärke des spektralen
 Anstiegs im gesamten Spektrum, im Bass und in den Höhen (0–100, relativ zum
 Titel). Das Modell wird im Worker nur einmal geladen.
-
-## TODO
-
-- [ ] Umbenennung von `smart-fades-remote` in `music-assistant-remote-analysis` prüfen.
-  Der neue Name würde Smart Fades, Sonic Analysis und Beat Detection gleichermaßen abdecken.
-  Vor der Umstellung die Verweise im Build-Workflow, im Loader, im Stack und in den Tests prüfen
-  und sicherstellen, dass bestehende Installationen weiterhin Updates erhalten.
