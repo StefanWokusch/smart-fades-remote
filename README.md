@@ -186,3 +186,10 @@ Die regulären Zeitstempel in `beats` und `downbeats` bleiben für Überblendung
 Pro Treffer enthalten `strength`, `bass` und `high` die Stärke des spektralen
 Anstiegs im gesamten Spektrum, im Bass und in den Höhen (0–100, relativ zum
 Titel). Das Modell wird im Worker nur einmal geladen.
+
+## TODO
+
+- [ ] Umbenennung von `smart-fades-remote` in `music-assistant-remote-analysis` prüfen.
+  Der neue Name würde Smart Fades, Sonic Analysis und Beat Detection gleichermaßen abdecken.
+  Vor der Umstellung die Verweise im Build-Workflow, im Loader, im Stack und in den Tests prüfen
+  und sicherstellen, dass bestehende Installationen weiterhin Updates erhalten.
