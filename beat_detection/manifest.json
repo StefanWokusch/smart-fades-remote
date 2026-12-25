@@ -1,0 +1,13 @@
+{
+  "type": "audio_analysis",
+  "domain": "beat_detection",
+  "name": "Beat Detection Remote",
+  "description": "Detect individual beats and downbeats with strength, bass and treble accents for lighting. Enable Smart Fades Remote first.",
+  "codeowners": [
+    "@StefanWokusch"
+  ],
+  "requirements": [],
+  "multi_instance": false,
+  "builtin": false,
+  "icon": "pulse"
+}

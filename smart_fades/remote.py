@@ -18,7 +18,7 @@ from . import SUPPORTED_FEATURES
 from .dispatch import PullQueue
 from .transport import (
     ABORT, CHUNK, DATA, FILE_BLOCK, MAX_FILE_BYTES, MAX_RESULT, MAX_SECONDS, PORT, PROTOCOL, VERSION,
-    HIT_VERSION, SONIC_VERSION, close, receive, send, tls_context, write_frame,
+    BEAT_VERSION, SONIC_VERSION, close, receive, send, tls_context, write_frame,
 )
 
 SOURCE_RETRY_SECONDS = 3600
@@ -34,8 +34,6 @@ async def setup(mass, manifest, config, *, auto_setup=False):
     except (ValueError, RuntimeError) as exc:
         raise SetupFailedError(f"Smart Fades Remote configuration: {exc}") from exc
     provider = RemoteSmartFades(mass, manifest, config, SUPPORTED_FEATURES)
-    if os.getenv("SF_BEAT_HITS") == "1":
-        provider.analysis_version = HIT_VERSION
     provider.context = context
     return provider
 
@@ -66,14 +64,20 @@ class RemoteAnalysis(AudioAnalysisProvider):
         return rows
 
 
-class RemoteSonic(RemoteAnalysis):
+class OptionalAnalysis(RemoteAnalysis):
     """The Smart Fades listener routes capable workers to this optional queue."""
-
-    analysis_version = SONIC_VERSION
 
     async def handle_async_init(self):
         await super().handle_async_init()
         self._queue = PullQueue(self._fetch)
+
+
+class RemoteSonic(OptionalAnalysis):
+    analysis_version = SONIC_VERSION
+
+
+class RemoteBeats(OptionalAnalysis):
+    analysis_version = BEAT_VERSION
 
 
 class RemoteSmartFades(RemoteAnalysis):
@@ -138,25 +142,27 @@ class RemoteSmartFades(RemoteAnalysis):
             name = str(hello.get("name", "worker"))[:80]
             await send(writer, "registered", protocol=PROTOCOL)
             self.logger.info("Smart Fades worker %r registered", name)
-            prefer_sonic = False
+            cursor = 0
             while not self._stopping:
                 pull = await receive(reader)
                 if pull["type"] != "ready":
                     raise ValueError("Expected a worker pull")
-                providers = []
-                if self.analysis_version == VERSION or pull.get("hit_version") == HIT_VERSION:
-                    providers.append(self)
-                if pull.get("sonic_version") == SONIC_VERSION:
-                    sonic = self.mass.get_provider("sonic_analysis")
-                    if isinstance(sonic, RemoteSonic) and sonic.available:
-                        providers.append(sonic)
-                        if prefer_sonic:
-                            providers.reverse()
-                for provider in providers:
+                providers = [self]
+                for domain, capability, cls in (
+                    ("sonic_analysis", "sonic_version", RemoteSonic),
+                    ("beat_detection", "beat_version", RemoteBeats),
+                ):
+                    if pull.get(capability) == cls.analysis_version:
+                        optional = self.mass.get_provider(domain)
+                        if isinstance(optional, cls) and optional.available:
+                            providers.append(optional)
+                for offset in range(len(providers)):
+                    index = (cursor + offset) % len(providers)
+                    provider = providers[index]
                     key = await provider._queue.claim()
                     if key is not None:
                         await self._job(reader, writer, name, provider, key)
-                        prefer_sonic = provider is self
+                        cursor = index + 1
                         break
                 else:
                     await send(writer, "wait", seconds=10)
@@ -216,19 +222,19 @@ class RemoteSmartFades(RemoteAnalysis):
                     or abs(decoded / CHUNK - details.duration) > 2):
                 raise ValueError("Invalid decoded duration")
             if provider is self:
-                analysis = validate(msg["analysis"], decoded / CHUNK,
-                                    require_hits=self.analysis_version == HIT_VERSION)
+                analysis = validate(msg["analysis"], decoded / CHUNK)
             else:
                 if self.mass.get_provider(provider.domain) is not provider or not provider.available:
                     retry = False
                     return
                 try:
-                    analysis = validate_sonic(msg.get("analysis"), decoded / CHUNK)
+                    validator = validate_beats if isinstance(provider, RemoteBeats) else validate_sonic
+                    analysis = validator(msg.get("analysis"), decoded / CHUNK)
                 except ValueError as exc:
                     retry = False
                     delay = SOURCE_RETRY_SECONDS
-                    self.logger.warning("Rejected Sonic result for %s/%s (job %s), retry in %ds: %s",
-                                        instance, item, job, delay, exc)
+                    self.logger.warning("Rejected %s result for %s/%s (job %s), retry in %ds: %s",
+                                        provider.domain, instance, item, job, delay, exc)
                     return
             if self.mass.get_provider(instance) is source and source.available:
                 await self.mass.streams.audio_analysis.set_audio_analysis(
@@ -320,7 +326,7 @@ def validate_sonic(data, seconds):
     return AudioAnalysisData.from_dict(clean)
 
 
-def validate(data, seconds, *, require_hits=False):
+def validate(data, seconds):
     """Accept only Smart Fades fields, never foreign metadata or arbitrary objects."""
     fields = ("duration", "bpm", "beats", "downbeats", "beats_per_bar", "key", "mode",
               "rms_energy", "spectral_centroid", "vocal_activity", "band_rms_low",
@@ -335,20 +341,29 @@ def validate(data, seconds, *, require_hits=False):
     for seq in (result.beats, result.downbeats):
         if seq is None or any(not 0 <= t <= seconds + 0.1 for t in seq) or sorted(seq) != seq:
             raise ValueError("Bad beat sequence")
-    if require_hits:
-        extra = data.get("extra_data")
-        hits = extra.get("beat_hits_v1") if isinstance(extra, dict) else None
-        if not isinstance(hits, dict):
-            raise ValueError("Missing hit analysis")
-        for key in ("frames", "downbeats"):
-            seq = hits.get(key)
-            if (not isinstance(seq, list) or len(seq) > seconds * 13 + 2
-                    or any(type(i) is not int or not 0 <= i <= seconds * 50 + 1 for i in seq)
-                    or any(b - a < 4 for a, b in zip(seq, seq[1:]))):
-                raise ValueError("Invalid hit frames")
-        if not set(hits["downbeats"]).issubset(hits["frames"]):
-            raise ValueError("Downbeat without a hit")
-        result.extra_data = {"beat_hits_v1": {
-            "frames": hits["frames"], "downbeats": hits["downbeats"],
-        }}
     return result
+
+
+def validate_beats(data, seconds):
+    """Store only aligned detections. Never contribute timing fields to the mixer."""
+    extra = data.get("extra_data") if isinstance(data, dict) else None
+    hits = extra.get("beat_detection_v1") if isinstance(extra, dict) else None
+    if not isinstance(hits, dict):
+        raise ValueError("Missing hit analysis")
+    clean = {}
+    for key in ("frames", "downbeats"):
+        seq = hits.get(key)
+        if (not isinstance(seq, list) or len(seq) > seconds * 13 + 2
+                or any(type(i) is not int or not 0 <= i <= seconds * 50 + 1 for i in seq)
+                or any(b - a < 4 for a, b in zip(seq, seq[1:]))):
+            raise ValueError("Invalid hit frames")
+        clean[key] = seq
+    if not set(clean["downbeats"]).issubset(clean["frames"]):
+        raise ValueError("Downbeat without a hit")
+    for key in ("strength", "bass", "high"):
+        seq = hits.get(key)
+        if (not isinstance(seq, list) or len(seq) != len(clean["frames"])
+                or any(type(v) is not int or not 0 <= v <= 100 for v in seq)):
+            raise ValueError(f"Invalid hit {key}")
+        clean[key] = seq
+    return AudioAnalysisData.from_dict({"extra_data": {"beat_detection_v1": clean}})

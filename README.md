@@ -1,11 +1,11 @@
-# Smart Fades Remote und Sonic Analysis Remote
+# Smart Fades Remote, Beat Detection Remote und Sonic Analysis Remote
 
 Ein Swarm-Stack für Music Assistant und zwei skalierbare Worker-Dienste. Das offizielle
 Server-Image bleibt updatefähig. Beim Start liest der Server die Loader- und Plugin-Version
 aus den öffentlichen Metadaten von `smart-fades-worker:file-v2`. Er lädt das
 passende Archiv von GitHub, prüft es und speichert es unter
 `/data/.smart-fades-<Commit>.zip`. Er ersetzt die Provider `smart_fades` und `sonic_analysis`
-im Container und ruft anschließend den originalen Startbefehl auf.
+im Container, ergänzt `beat_detection` und ruft anschließend den originalen Startbefehl auf.
 Der Startbefehl und die internen Schnittstellen sind auf Music Assistant
 2.11.1 mit Python 3.14 ausgelegt. Smart Fades verwendet weiterhin Analyseversion 3,
 Sonic Analysis verwendet Version 1.
@@ -142,7 +142,7 @@ angegebenen Commit und prüft ihn vor der Ausführung. Der Stack bleibt beim
 Loader-Update unverändert. Der Server vertraut dem Herausgeber des Worker-Images.
 Das Image-Label `io.github.stefanwokusch.smart-fades.plugin` liefert
 Git-Commit und SHA-256 des Installationsskripts. Der Updater prüft das Skript,
-der Installer zusätzlich die sieben Providerdateien. Der Server lädt keine
+der Installer zusätzlich die neun Providerdateien. Der Server lädt keine
 Image-Layer des Workers herunter.
 
 Wenn der Abruf oder die Prüfung scheitert, verwendet der Updater das zuletzt
@@ -167,16 +167,22 @@ Ablauf mit zwei synthetischen FLAC-Dateien einschließlich der Sonic-Ähnlichkei
 bei unerreichbaren Workern. Der Workflow veröffentlicht nur das Worker-Image
 in GHCR. Das Deployment erfolgt separat in Portainer.
 
-## Optionale Schlagzeitpunkte
+## Beat Detection Remote (optional)
 
-`SF_BEAT_HITS=1` am MA-Dienst aktiviert Smart-Fades-Analyseversion 4. Aktualisiere
-auch die Worker. Ältere Worker erhalten bei aktivierter Option keine Smart-Fades-Jobs.
-Version 3 enthält nur das Taktraster. Die Worker analysieren diese Titel einmal neu.
-Sonic Analysis bleibt bei Version 1.
+Aktualisiere den Server und die Worker über denselben Tag `file-v2`.
+Lass Smart Fades Remote als gemeinsamen Listener aktiviert. Füge unter
+**Audioanalyse** den Anbieter **Beat Detection Remote** hinzu. Er hat einen
+eigenen Fortschritt, eigene Ergebnisse (Version 1) und einen eigenen Durchlauf
+pro Datei. Ältere Worker erhalten weiterhin nur ihre bisherigen Aufgaben.
+`SF_BEAT_HITS` wird ignoriert. Vorhandene Smart-Fades-Zeilen der Versionen
+3 und 4 bleiben gültig. Neue Smart-Fades-Ergebnisse verwenden Version 3.
 
 Die Worker nutzen die lokalen Maxima der Beat-This-Ausgabe vor der DBN-Nachbearbeitung.
 Ein Treffer benötigt einen positiven Logit und einen gleichzeitigen Anstieg im
 Log-Mel-Spektrum. Das ist eine Schätzung, keine Erkennung einzelner Instrumente.
-`extra_data.beat_hits_v1.frames` und `downbeats` enthalten sortierte Frame-Indizes
+`extra_data.beat_detection_v1.frames` und `downbeats` enthalten sortierte Frame-Indizes
 mit 50 Hz. Taktanfänge sind eine Teilmenge der Treffer. Leere Listen sind gültig.
 Die regulären Zeitstempel in `beats` und `downbeats` bleiben für Überblendungen erhalten.
+Pro Treffer enthalten `strength`, `bass` und `high` die Stärke des spektralen
+Anstiegs im gesamten Spektrum, im Bass und in den Höhen (0–100, relativ zum
+Titel). Das Modell wird im Worker nur einmal geladen.

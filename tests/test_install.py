@@ -27,7 +27,8 @@ def archive(rev=REV, corrupt=None):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
         for name in ["install.py", *["smart_fades/" + f for f in FILES],
-                     "sonic_analysis/__init__.py", "sonic_analysis/manifest.json"]:
+                     "sonic_analysis/__init__.py", "sonic_analysis/manifest.json",
+                     "beat_detection/__init__.py", "beat_detection/manifest.json"]:
             data = (ROOT / name).read_bytes()
             if name == corrupt:
                 data += b"\nraise Exception('tamper')\n"
@@ -108,6 +109,8 @@ class Installation(unittest.TestCase):
 
     def verify(self):
         for name in ("__init__.py", "manifest.json"):
+            self.assertEqual((self.target.parent / "beat_detection" / name).read_bytes(),
+                             (ROOT / "beat_detection" / name).read_bytes())
             self.assertEqual((self.sonic / name).read_bytes(), (ROOT / "sonic_analysis" / name).read_bytes())
         self.assertEqual((self.sonic / "vendored_clap.py").read_bytes(), b"stock helper")
         self.assertEqual(sorted(f.name for f in self.target.iterdir()), sorted(FILES))
@@ -137,7 +140,15 @@ class Installation(unittest.TestCase):
             self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
             self.assertFalse(list(self.storage.glob("*.zip")))
 
-    def test_second_provider_failure_restores_both(self):
+    def test_preserve_unmanaged_provider(self):
+        existing = self.target.parent / "beat_detection"
+        existing.mkdir()
+        (existing / "manifest.json").write_bytes(b"other")
+        self.start(archive())
+        self.assertEqual((existing / "manifest.json").read_bytes(), b"other")
+        self.assertEqual((self.target / "manifest.json").read_bytes(), b"stock")
+
+    def test_third_provider_failure_restores_all(self):
         rename = Path.rename
         def fail_second(path, dest):
             if path.parent.name == "new" and path.name == "sonic_analysis":
@@ -145,6 +156,7 @@ class Installation(unittest.TestCase):
             return rename(path, dest)
         with patch.object(Path, "rename", fail_second):
             self.start(archive())
+        self.assertFalse((self.target.parent / "beat_detection").exists())
         for folder in (self.sonic, self.target):
             self.assertEqual((folder / "manifest.json").read_bytes(), b"stock")
         self.assertTrue((self.target / "provider.py").exists())

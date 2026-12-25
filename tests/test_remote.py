@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
+from beat_analyzer import beat_hits
 from smart_fades.transport import CHUNK, DATA, FILE_BLOCK, PROTOCOL, close, receive, send, tls_context
 
 with patch.dict(sys.modules, {
@@ -21,7 +22,7 @@ with patch.dict(sys.modules, {
     "music_assistant.models.audio_analysis": NS(AudioAnalysisData=NS(from_dict=lambda d: NS(**d))),
     "music_assistant.models.audio_analysis_provider": NS(AudioAnalysisProvider=object),
 }):
-    from smart_fades.remote import PullQueue, RemoteSmartFades, RemoteSonic, validate, validate_sonic
+    from smart_fades.remote import PullQueue, RemoteSmartFades, RemoteSonic, RemoteBeats, validate_beats, validate_sonic
 
 
 def sonic_result():
@@ -57,24 +58,31 @@ class HitTests(unittest.TestCase):
         import numpy as np
         logits = np.full(360, -8.0)
         down = logits.copy()
-        inputs = np.zeros((360, 12))
+        inputs = np.zeros((360, 128))
         # Uneven hits, a double peak, a predicted beat in silence and an
         # acoustic edge with no network peak. Neither alone can fire a light.
         logits[[5, 6, 33, 99, 233]] = [9, 6, 3, 5, 4]
         down[[6, 99, 123]] = 5
         inputs[[6, 32, 123, 233]] = 2
-        self.assertEqual(worker.beat_hits(logits, down, inputs),
-                         {"frames": [5, 33, 233], "downbeats": [5]})
-        self.assertEqual(worker.beat_hits(logits, down, inputs * 0),
-                         {"frames": [], "downbeats": []})
+        inputs[6, 7:] = 0
+        inputs[32, :90] = 0
+        hits = beat_hits(logits, down, inputs)
+        self.assertEqual(hits["frames"], [5, 33, 233])
+        self.assertEqual(hits["downbeats"], [5])
+        self.assertEqual(hits["bass"][:2], [100, 0])
+        self.assertEqual(hits["high"][:2], [0, 100])
+        self.assertLess(hits["strength"][0], hits["strength"][2])
+        self.assertTrue(all(not v for v in beat_hits(logits, down, inputs * 0).values()))
 
     def test_reject_incomplete_or_forged_hit_rows(self):
         data = result().to_dict()
         for bad in (None, {}, {"frames": [1, 2]}, {"frames": [52], "downbeats": []},
-                    {"frames": [10], "downbeats": [11]}):
-            data["extra_data"] = {"beat_hits_v1": bad}
+                    {"frames": [10], "downbeats": [11]},
+                    dict(frames=[5], downbeats=[], strength=[1], bass=[101], high=[2]),
+                    dict(frames=[5], downbeats=[], strength=[], bass=[0], high=[2])):
+            data["extra_data"] = {"beat_detection_v1": bad}
             with self.assertRaises(ValueError):
-                validate(data, 1, require_hits=True)
+                validate_beats(data, 1)
 
 
 class Sessions(unittest.IsolatedAsyncioTestCase):
@@ -148,11 +156,11 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
             if isinstance(r, Exception):
                 raise r
 
-    def start_worker(self, finalize=None, sonic=None):
+    def start_worker(self, finalize=None, sonic=None, beats=None):
         engine = NS(_start_analysis=AsyncMock(return_value=True), process_pcm_chunk=AsyncMock(),
                     _finalize=AsyncMock(side_effect=finalize, return_value=result()), cancel=AsyncMock())
         self.tasks.append(asyncio.create_task(worker.session(
-            engine, self.client, "127.0.0.1", self.port, sonic=sonic)))
+            engine, self.client, "127.0.0.1", self.port, sonic=sonic, beats=beats)))
         return engine
 
     def enable_sonic(self):
@@ -166,20 +174,28 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         return sonic
 
     async def test_only_capable_workers_store_hit_rows(self):
-        self.provider.analysis_version = 4
+        p = self.provider
+        source = p.mass.get_provider("local")
+        beats = RemoteBeats()
+        beats.domain, beats.mass, beats.logger = "beat_detection", p.mass, p.logger
+        beats.available = True
+        beats._queue = PullQueue(beats._fetch)
+        p.mass.get_provider.side_effect = lambda name: beats if name == beats.domain else source
+        p.mass.streams.audio_analysis.get_audio_analysis_version.side_effect = (
+            lambda item, instance, domain: (4 if item == "one" else 3) if domain == "smart_fades" else None)
         old = self.start_worker()
         await asyncio.sleep(.2)
         old._start_analysis.assert_not_awaited()
         self.assertFalse(self.reads)
-        hits = {"frames": [5, 26], "downbeats": [5]}
-        worker_engine = self.start_worker()
-        worker_engine.hit_version = 4
-        worker_engine._finalize.return_value = NS(to_dict=lambda: dict(
-            result().to_dict(), extra_data={"beat_hits_v1": hits, "other": "ignored"}))
+        hits = dict(frames=[5], downbeats=[5], strength=[80], bass=[90], high=[0])
+        row = dict(beats=[99], extra_data={"beat_detection_v1": hits, "other": "ignored"})
+        engine = NS(_start_analysis=AsyncMock(return_value=True), process_pcm_chunk=AsyncMock(),
+                    _finalize=AsyncMock(return_value=NS(to_dict=lambda: row)), cancel=AsyncMock())
+        self.start_worker(beats=engine)
         await asyncio.wait_for(self.done.wait(), 10)
-        self.assertEqual(self.versions, [("smart_fades", 4)] * 3)
-        self.assertEqual(self.last.extra_data, {"beat_hits_v1": hits})
-        self.assertEqual(self.last.beats, [0])
+        self.assertEqual(self.versions, [("beat_detection", 1)] * 3)
+        self.assertEqual(self.last.extra_data, {"beat_detection_v1": hits})
+        self.assertFalse(hasattr(self.last, "beats"))
 
     async def test_old_worker_only_pulls_fades(self):
         sonic = self.enable_sonic()

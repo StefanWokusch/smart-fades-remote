@@ -1,5 +1,6 @@
 *
 !worker.py
+!beat_analyzer.py
 !Dockerfile
 !smart_fades/
 smart_fades/*

@@ -9,11 +9,12 @@ import tempfile
 
 PROVIDERS = {
     "smart_fades": ("__init__.py", "dispatch.py", "manifest.json", "remote.py", "transport.py"),
+    "beat_detection": ("__init__.py", "manifest.json"),
     "sonic_analysis": ("__init__.py", "manifest.json"),
 }
 NAMES = tuple(f"{domain}/{name}" for domain, names in PROVIDERS.items() for name in names)
-# Digest of both provider packages, independent of GitHub ZIP compression.
-EXPECTED = "414765c28a958ac3d78735d947e43b5c9cd4c345f9597b94d4c0436ea102147c"
+# Digest of all provider packages, independent of GitHub ZIP compression.
+EXPECTED = "449027ecd77680102f77be41dbc28f4e5fc758cfe1da2d080df41b171e97a748"
 
 
 def checksum(files):
@@ -24,6 +25,11 @@ def install(archive, root, cache, raw):
     base = Path(sysconfig.get_path("purelib")) / "music_assistant/providers"
     for domain in PROVIDERS:
         target = base / domain
+        if domain == "beat_detection":
+            if target.is_symlink() or (target.exists() and
+                    (ismount(target) or not (target / ".remote-managed").is_file())):
+                raise RuntimeError("Refusing to overwrite an unrelated beat_detection provider")
+            continue
         if ismount(target) or not (target / "manifest.json").is_file():
             raise RuntimeError(f"Missing or mounted {domain} provider")
     files = {}
@@ -48,6 +54,8 @@ def install(archive, root, cache, raw):
         new, old = Path(temp) / "new", Path(temp) / "old"
         old.mkdir()
         (new / "smart_fades").mkdir(parents=True)
+        (new / "beat_detection").mkdir()
+        (new / "beat_detection" / ".remote-managed").touch()
         # Sonic Similarity optionally imports the stock vendored CLAP text encoder.
         shutil.copytree(base / "sonic_analysis", new / "sonic_analysis",
                         ignore=shutil.ignore_patterns("__pycache__"))
@@ -56,16 +64,18 @@ def install(archive, root, cache, raw):
         moved = []
         try:
             for domain in PROVIDERS:
-                shutil.move(str(base / domain), str(old / domain))
+                if (base / domain).exists():
+                    shutil.move(str(base / domain), str(old / domain))
                 moved.append(domain)
                 (new / domain).rename(base / domain)
         except Exception:
             for domain in reversed(moved):
                 if (base / domain).exists():
                     (base / domain).rename(new / domain)
-                (old / domain).rename(base / domain)
+                if (old / domain).exists():
+                    (old / domain).rename(base / domain)
             raise
-    print("Smart Fades Remote + Sonic Analysis Remote installed from",
+    print("Smart Fades Remote + Beat Detection Remote + Sonic Analysis Remote installed from",
           "cache" if cached else "GitHub", root, flush=True)
 
 

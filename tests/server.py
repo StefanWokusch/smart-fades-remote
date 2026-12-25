@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 import traceback
 
-# Install both packages into the throwaway server before MA imports providers.
+# Install all packages into the throwaway server before MA imports providers.
 def install_test_packages():
     from io import BytesIO
     from zipfile import ZipFile
@@ -27,6 +27,7 @@ def install_test_packages():
 if os.getenv("SF_ISOLATED_TEST") != "1":
     raise RuntimeError("Run only inside the disposable test image")
 install_test_packages()
+# Simulate an existing deployment. This obsolete flag must no longer change the version.
 os.environ["SF_BEAT_HITS"] = "1"
 
 from music_assistant.mass import MusicAssistant
@@ -79,8 +80,14 @@ async def main():
             mass.config.set("providers/sonic_analysis", sonic.to_dict())
             await mass.load_provider_config(sonic)
             await asyncio.wait_for(mass.get_provider("sonic_analysis").initialized.wait(), 10)
+            beats = ProviderConfig(values={}, type=ProviderType.AUDIO_ANALYSIS,
+                                   domain="beat_detection", instance_id="beat_detection")
+            mass.config.set("providers/beat_detection", beats.to_dict())
+            await mass.load_provider_config(beats)
+            await asyncio.wait_for(mass.get_provider("beat_detection").initialized.wait(), 10)
             for _ in range(600):
                 if (await aa.get_audio_analysis_count("smart_fades") == 2
+                        and await aa.get_audio_analysis_count("beat_detection") == 2
                         and await aa.get_audio_analysis_count("sonic_analysis") == 2):
                     break
                 await asyncio.sleep(0.5)
@@ -89,8 +96,14 @@ async def main():
                 a = await aa.get_audio_analysis(f"Pulse{i}.flac", local.instance_id,
                                                 priority=("smart_fades",))
                 assert a and 31.9 < a.duration < 32.1 and len(a.rms_energy) == 1800
-                assert await aa.get_audio_analysis_version(f"Pulse{i}.flac", local.instance_id, "smart_fades") == 4
-                hits = a.extra_data["beat_hits_v1"]
+                assert await aa.get_audio_analysis_version(f"Pulse{i}.flac", local.instance_id, "smart_fades") == 3
+                item = f"Pulse{i}.flac"
+                assert await aa.get_audio_analysis_version(item, local.instance_id, "beat_detection") == 1
+                combined = await aa.get_audio_analysis(item, local.instance_id,
+                                                       priority=("beat_detection", "smart_fades"))
+                assert combined.beats == a.beats
+                hits = combined.extra_data["beat_detection_v1"]
+                assert all(len(hits[key]) == len(hits["frames"]) for key in ("strength", "bass", "high"))
                 assert isinstance(hits["frames"], list) and set(hits["downbeats"]) <= set(hits["frames"])
                 print("Verified", i, a.duration, a.bpm, len(a.beats), a.key)
                 item = f"Pulse{i}.flac"
